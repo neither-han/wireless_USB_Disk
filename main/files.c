@@ -194,6 +194,7 @@ static int jobs(Visit fn, void *ctx, const char *match) {
     f_closedir(&dir);
     return status;
 }
+#include "delete.inc"
 int list_files(const char *path, Visit fn, void *ctx) {
     if (!view())
         return 503;
@@ -218,6 +219,12 @@ int list_files(const char *path, Visit fn, void *ctx) {
         Entry e = {.size = i.fsize};
         strcpy(e.name, i.fname);
         strcpy(e.state, (i.fattrib & AM_DIR) ? "dir" : ready ? "ready" : "busy");
+        if (staged && ready && !(i.fattrib & AM_DIR)) {
+            char full[PATH_LEN];
+            int n = snprintf(full, sizeof(full), "%s%s%s", path, *path ? "/" : "", i.fname);
+            if (n > 0 && n < sizeof(full) && deleting(full))
+                strcpy(e.state, "deleting");
+        }
         if (!fn(ctx, &e))
             break;
     }
@@ -263,8 +270,14 @@ int upload(const char *name, uint32_t n, Stream read, void *ctx, Entry *e, char 
         status = 500;
     for (uint32_t left = n; status == 200 && left;) {
         int k = left > CHUNK ? CHUNK : left;
-        int got = read(ctx, data_buf, k);
-        if (got <= 0 || got > k) {
+        int got = 0;
+        while (got < k) {
+            int nread = read(ctx, data_buf + got, k - got);
+            if (nread <= 0 || nread > k - got)
+                break;
+            got += nread;
+        }
+        if (got != k) {
             status = 408;
             break;
         }
@@ -284,7 +297,7 @@ int upload(const char *name, uint32_t n, Stream read, void *ctx, Entry *e, char 
         f_unlink(path);
         return status;
     }
-    if (!verify(path, n, hash))
+    if (!verify(path, n, hash) || !staged)
         return 500;
     Job j = {.size = n};
     strcpy(j.name, name);
@@ -343,6 +356,74 @@ static bool format_ok(FIL *f, const char *name) {
     }
     return n > 0;
 }
+#if defined(ESP_PLATFORM) && CONFIG_NH_PIPELINE
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
+typedef struct {
+    FIL *file;
+    uint8_t *buf;
+    UINT count;
+} Prefetch;
+static QueueHandle_t reads, completed;
+static uint8_t *alternate;
+static void reader(void *unused) {
+    Prefetch req;
+    for (;;) {
+        xQueueReceive(reads, &req, portMAX_DELAY);
+        bool ok = get(req.file, req.buf, req.count);
+        xQueueSend(completed, &ok, portMAX_DELAY);
+    }
+}
+static bool pipeline_ready(void) {
+    static bool attempted;
+    if (attempted)
+        return alternate != NULL;
+    attempted = true;
+    alternate = heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    reads = xQueueCreate(1, sizeof(Prefetch));
+    completed = xQueueCreate(1, sizeof(bool));
+    if (alternate && reads && completed && xTaskCreate(reader, "sd-read", 4608, NULL, 5, NULL) == pdPASS)
+        return true;
+    free(alternate);
+    alternate = NULL;
+    if (reads)
+        vQueueDelete(reads);
+    if (completed)
+        vQueueDelete(completed);
+    return false;
+}
+// Exactly one read can be outstanding. Always join it before closing the file,
+// including on disconnect and USB version changes. The HTTP worker owns exclusive.
+static int stream_public(FIL *file, Stream send, void *ctx) {
+    uint32_t left = f_size(file);
+    uint8_t *buf = data_buf;
+    UINT n = left > CHUNK ? CHUNK : left;
+    if (!n || !get(file, buf, n))
+        return 409;
+    left -= n;
+    while (unchanged()) {
+        UINT next = left > CHUNK ? CHUNK : left;
+        Prefetch req = {file, buf == data_buf ? alternate : data_buf, next};
+        if (next)
+            xQueueSend(reads, &req, portMAX_DELAY);
+        bool ok = true, sent = unchanged() && send(ctx, buf, n) == n;
+        if (next)
+            xQueueReceive(completed, &ok, portMAX_DELAY);
+        if (!ok || !unchanged())
+            return 409;
+        if (!sent)
+            return 408;
+        if (!next)
+            return 200;
+        left -= next;
+        buf = req.buf;
+        n = next;
+    }
+    return 409;
+}
+#endif
 int download(const char *path, bool queued, Stream send, void *ctx) {
     char file[PATH_LEN];
     FIL f = {0};
@@ -375,6 +456,14 @@ int download(const char *path, bool queued, Stream send, void *ctx) {
     if (queued && f_open(&f, file, FA_READ) != FR_OK)
         return 503;
     int status = check_chain(&f) ? 200 : 409;
+#if defined(ESP_PLATFORM) && CONFIG_NH_PIPELINE
+    if (!queued && status == 200 && f_size(&f) > CHUNK && pipeline_ready()) {
+        status = stream_public(&f, send, ctx);
+        if (f_close(&f) != FR_OK || !unchanged())
+            return 409;
+        return status;
+    }
+#endif
     Hash h;
     bool hashing = queued && begin(&h);
     if (queued && (!hashing || f_size(&f) != j.size))
@@ -479,6 +568,23 @@ void merge_jobs(uint64_t budget) {
     if (f_opendir(&dir, "1:/") != FR_OK)
         return;
     while (f_readdir(&dir, &i) == FR_OK && i.fname[0]) {
+        // Reclaim completed receipts one boot after publication. A .DAT left by a
+        // reset is retained unless the destination still has identical SHA-256.
+        if (strlen(i.fname) == 11 && !strcasecmp(i.fname + 8, ".OK")) {
+            memcpy(id, i.fname, 8);
+            id[8] = 0;
+            if (read_job(id, &j, true)) {
+                char dat[24], done[24], dst[PATH_LEN];
+                private_path(dat, id, "DAT");
+                private_path(done, id, "OK");
+                snprintf(dst, sizeof(dst), "0:/%s", j.name);
+                FRESULT prior = f_stat(dat, NULL);
+                if (prior == FR_NO_FILE ||
+                    (prior == FR_OK && verify(dst, j.size, j.hash) && f_unlink(dat) == FR_OK))
+                    f_unlink(done);
+            }
+            continue;
+        }
         if (!filename_id(i.fname, id) || !read_job(id, &j, false) || j.size > budget)
             continue;
         if (merge_one(id, &j))

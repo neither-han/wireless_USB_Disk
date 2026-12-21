@@ -1,10 +1,4 @@
-# Empty AP password opens the hotspot. For WPA2, use 8-63 printable ASCII characters.
 version=1
-[ap]
-ssid=ExampleNetwork
-password=
-ip=192.168.4.1
-netmask=255.255.255.0
 [sta]
 ssid=
 password=

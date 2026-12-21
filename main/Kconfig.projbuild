@@ -1,11 +1,30 @@
 menu "NH wireless disk"
 config NH_CLK
     int "SDMMC CLK GPIO"
-    default 39
+    default 36
 config NH_CMD
     int "SDMMC CMD GPIO"
-    default 38
+    default 35
 config NH_D0
     int "SDMMC DAT0 GPIO"
-    default 40
+    default 37
+config NH_D1
+    int "SDMMC DAT1 GPIO"
+    default 38
+config NH_D2
+    int "SDMMC DAT2 GPIO"
+    default 33
+config NH_D3
+    int "SDMMC DAT3 GPIO"
+    default 34
+config NH_SD_FAST
+    bool "Try 40 MHz SD high-speed first"
+    default y
+config NH_PIPELINE
+    bool "Overlap SD read and HTTP transmission"
+    default y
+config NH_CHUNK_KB
+    int "HTTP buffer KiB"
+    range 8 16
+    default 16
 endmenu

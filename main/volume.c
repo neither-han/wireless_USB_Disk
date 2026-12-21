@@ -2,8 +2,10 @@
 #include <stdatomic.h>
 static FATFS fs[2];
 static Region part[2];
-static bool handed, private_write;
-bool available, staged, clean_public;
+static bool handed;
+static atomic_bool private_write;
+atomic_bool staged;
+bool available, clean_public;
 static atomic_uint epoch, last_write;
 static unsigned snapshot, seen;
 static uint32_t since;
@@ -67,6 +69,11 @@ static bool layout(uint32_t n) {
         }
     return true;
 }
+#include "stage_map.inc"
+unsigned usb_version(void) { return atomic_load(&epoch); }
+bool usb_quiet(void) {
+    return !(usb_version() & 1) && (uint32_t)(now_ms() - atomic_load(&last_write)) >= 2000;
+}
 DSTATUS media_status(BYTE d) {
     if (d > 1 || !part[d].count)
         return STA_NOINIT;
@@ -81,7 +88,12 @@ static DRESULT io(BYTE d, void *buf, uint32_t s, UINT n, bool wr) {
     while (n) {
         UINT step = n > 8 ? 8 : n;
         bus_lock(false);
-        bool ok = (d || unchanged()) && hw_rw(part[d].first + s, buf, step, wr);
+        uint32_t physical = part[d].first + s;
+        bool ok = d ? ((!handed || staged) && (!wr || private_write) &&
+                       (!container.mapped || map_page(s, &physical, &step)))
+                    : unchanged();
+        if (ok)
+            ok = hw_rw(physical, buf, step, wr);
         bus_unlock();
         if (!ok)
             return RES_ERROR;
@@ -146,6 +158,7 @@ static bool clean_volume(unsigned d) {
 }
 bool disk_start(uint32_t n) {
     clean_public = false;
+    memset(&container, 0, sizeof(container));
     available = staged = handed = private_write = false;
     snapshot = epoch = 2;
     seen = 0;
@@ -159,7 +172,9 @@ bool disk_start(uint32_t n) {
         return false;
     }
     clean_public = clean_volume(0);
-    if (part[1].count && f_mount(&fs[1], "1:", 1) == FR_OK && !fs[1].volbase && clean_volume(1)) {
+    // Never write a physical second partition. A validated ordinary file is the only stage.
+    part[1].count = 0;
+    if (map_container() && f_mount(&fs[1], "1:", 1) == FR_OK && !fs[1].volbase && clean_volume(1)) {
         char m[32] = {0};
         size_t len;
         if (read_small("1:/NHSTAGE.ID", m, sizeof(m) - 1, &len) && len == strlen(MARKER) &&
@@ -181,6 +196,10 @@ bool usb_blocks(uint32_t lba, uint32_t off, void *buf, uint32_t n, bool write) {
     if (write)
         atomic_fetch_add(&epoch, 1);
     bool ok = true;
+    if (write && container.mapped && staged && (off || n % 512 || !map_intact(lba, buf, n / 512))) {
+        staged = false;
+        private_write = false;
+    }
     while (n && ok) {
         uint32_t sector = part[0].first + lba;
         uint32_t step = n >= 512 && !off ? (n / 512) * 512 : ((512 - off) < n ? 512 - off : n);

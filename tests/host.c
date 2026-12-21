@@ -17,24 +17,6 @@ uint32_t now_ms(void) { return tick; }
 void advance(void) { tick += 2500; }
 uint32_t random_id(void) { return ++sequence; }
 void register_drives(void) {}
-static unsigned fake_card = 1;
-void card_identity(char hex[65]) { digest(&fake_card, sizeof(fake_card), hex); }
-void single_boot(unsigned id, int cold) {
-    fake_card = id;
-    assert(disk_start(CARD));
-    staged = false;
-    boot_config(cold);
-    give_to_usb();
-    advance();
-    assert(view());
-    observed();
-    advance();
-}
-int no_card_defaults(void) {
-    Network c;
-    defaults_for_device(&c, "112233AABBCC");
-    return validate(&c) && !strcmp(c.ap, "NH-112233AABBCC") && !strcmp(c.key, "112233AABBCC") && !*c.sta;
-}
 bool hw_rw(uint32_t s, void *p, uint32_t n, bool w) {
     assert(image && s < CARD && n <= CARD - s);
     if (_fseeki64(image, (int64_t)s * 512, SEEK_SET))
@@ -75,7 +57,7 @@ static void mbr(uint32_t second) {
     uint8_t b[512] = {0};
     b[510] = 85;
     b[511] = 170;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < (second ? 2 : 1); i++) {
         uint8_t *p = b + 446 + 16 * i;
         p[4] = 12;
         uint32_t s = i ? second : 2048, n = VOL;
@@ -86,7 +68,8 @@ static void mbr(uint32_t second) {
 }
 void reboot_disk(uint64_t budget) {
     assert(disk_start(CARD));
-    boot_config(true);
+    if (budget)
+        apply_deletes();
     merge_jobs(budget);
     give_to_usb();
     advance();
@@ -94,7 +77,14 @@ void reboot_disk(uint64_t budget) {
     observed();
     advance();
 }
-void init_disk(void) {
+static uint32_t stage_lba;
+int has_stage(void) { return staged; }
+void stage_usb_override(void) {
+    uint8_t b[512];
+    assert(usb_blocks(stage_lba, 0, b, 512, false) && usb_blocks(stage_lba, 0, b, 512, true));
+    assert(!staged && media_write(1, b, 0, 1) == RES_WRPRT);
+}
+void init_disk(void *header) {
     assert(!image);
     image = tmpfile();
     assert(image);
@@ -105,26 +95,34 @@ void init_disk(void) {
     assert(!disk_start(CARD));
     mbr(2049);
     assert(!disk_start(CARD));
-    mbr(2048 + VOL);
+    mbr(0);
     formatting = true;
     MKFS_PARM options = {.fmt = FM_FAT32 | FM_SFD, .n_fat = 2, .au_size = 16384};
-    for (int d = 0; d < 2; d++)
-        assert(!f_mkfs(d ? "1:" : "0:", &options, data_buf, CHUNK));
+    assert(!f_mkfs("0:", &options, data_buf, CHUNK));
     formatting = false;
-    assert(disk_start(CARD) && !staged && media_write(1, data_buf, 0, 1) == RES_WRPRT);
-    formatting = true;
-    assert(write_new("1:/NHSTAGE.ID", MARKER, strlen(MARKER)));
-    formatting = false;
+    assert(disk_start(CARD) && !staged && media_write(1, data_buf, 0, 1) != RES_OK);
+    FIL f = {0};
+    UINT written;
+    assert(f_open(&f, "0:/NHSTAGE.BIN", FA_CREATE_NEW | FA_WRITE) == FR_OK);
+    assert(f_write(&f, header, 320 * 512, &written) == FR_OK && written == 320 * 512);
+    assert(f_lseek(&f, STAGE_SECTORS * 512) == FR_OK && f_size(&f) == STAGE_SECTORS * 512);
+    stage_lba = f.obj.fs->database + (f.obj.sclust - 2) * f.obj.fs->csize;
+    assert(f_close(&f) == FR_OK);
     reboot_disk(0);
     assert(staged && capacity() == VOL);
     assert(!usb_blocks(VOL, 0, data_buf, 1, true) && !usb_blocks(VOL - 1, 511, data_buf, 2, true));
     assert(!usb_blocks(1, 512, data_buf, 1, true) && media_write(0, data_buf, 1, 1) == RES_WRPRT);
     assert(media_read(0, data_buf, VOL, 1) == RES_PARERR);
     assert(usb_blocks(0, 0, data_buf, 512, false) && le32(data_buf + 28) == 0);
+    data_buf[65] ^= 1;
+    assert(usb_blocks(0, 0, data_buf, 512, true) && staged);
+    assert(view());
+    observed();
+    advance();
 }
 void interrupt_usb(void) {
-    uint8_t b[4];
-    assert(usb_blocks(0, 3, b, 4, false) && usb_blocks(0, 3, b, 4, true));
+    uint8_t b[512];
+    assert(usb_blocks(1, 0, b, 512, false) && usb_blocks(1, 0, b, 512, true));
 }
 static uint32_t live_sector;
 int simulate_host(const char *name, const char *text) {
@@ -205,17 +203,11 @@ int simulate_move(const char *a, const char *b) {
     host = false;
     return status;
 }
-int queue_text(char *s) {
-    Network c;
-    return parse(s, strlen(s), &c) ? queue_config(&c) : 400;
-}
 int validate_text(char *s) {
     Network c;
     return parse(s, strlen(s), &c);
 }
-int matches_active(char *s) {
+int valid_card_config(void) {
     Network c;
-    return parse(s, strlen(s), &c) && !memcmp(&active, &c, sizeof(c));
+    return read_network(&c) && !strcmp(c.sta, "Lab");
 }
-const char *selected(void) { return active.ap; }
-const char *pending_state(void) { return config_status; }

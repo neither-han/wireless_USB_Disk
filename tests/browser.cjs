@@ -21,71 +21,68 @@ const fs=require('fs'),assert=require('assert');
  {name:'SDS2504X Plus_Binary_C1_1.bin',size:20004096,state:'ready'},
  {name:'NH_示例波形.csv',size:27252,state:'queued',id:'12345678'},
  {name:'SDS2504X Plus_Matlab_C1_1.mat',size:240000400,state:'busy'}],
- usb:true,card:true,stage:true,free:1820000000};
- for(const [role,width] of [['ap',1366],['sta',375],['settings',1366],['settings',360],['ap',320]]){
+ usb:true,card:true,stage:true,free:272392192};
+ const html=fs.readFileSync((process.env.NH_BUILD||'build-r04')+'/esp-idf/main/sta.html','utf8');
+ for(const width of [1366,375,320]){
   const page=await browser.newPage({viewport:{width,height:900}});
-  const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  let count=0,submission;
+  page.setDefaultTimeout(5000);
+  const errors=[],requests=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  const sample=structuredClone(data);
+  sample.token='demo';sample.epoch=42;
   await page.route('**/*',route=>{
-   const uri=new URL(route.request().url()).pathname;count++;
-   if(uri==='/')return route.fulfill({contentType:'text/html; charset=utf-8',body:fs.readFileSync('build/esp-idf/main/'+role+'.html')});
+   const req=route.request(),uri=decodeURIComponent(new URL(req.url()).pathname);
+   if(uri==='/')return route.fulfill({contentType:'text/html; charset=utf-8',body:html});
+   if(uri==='/api/files')return route.fulfill({json:sample});
    if(uri.startsWith('/files/'))return route.fulfill({body:uri.endsWith('.jpg')?jpg:png,contentType:'application/octet-stream'});
-   if(uri==='/api/network'&&route.request().method()==='POST'){
-    submission={body:route.request().postData(),headers:route.request().headers()};
-    return route.fulfill({status:202,json:{state:'pending'}});
+   if(uri.startsWith('/api/transfers/'))return route.fulfill({json:sample.files.at(-1)});
+   if(req.method()!=='POST')return route.abort();
+   requests.push(uri);
+   assert.equal(req.headers()['x-nh-token'],'demo');
+   let state='removed';
+   if(uri.startsWith('/upload/')){
+    assert.equal(req.headers()['x-nh-upload'],'1');
+    const file={name:uri.slice(8),state:'queued',size:req.postDataBuffer().length,id:'a01b2345'};
+    sample.files.push(file);return route.fulfill({status:201,json:file});
    }
-   if(uri==='/api/files')return route.fulfill({json:data});
-   if(uri==='/api/network')return route.fulfill({json:{ap:'ExampleNetwork',ip:'192.168.4.1',mask:'255.255.255.0',sta:'NH-Lab',mode:'static',addr:'192.168.1.80',netmask:'255.255.255.0',gw:'192.168.1.1',actual:'192.168.1.80',source:'SD-root',status:'none',stage:false,editable:true,open:true,savedPass:true,token:'demo'}});
-   return route.abort();
+   assert.equal(req.headers()['x-nh-confirm'],'delete');
+   assert.equal(req.headers()['x-nh-version'],'42');
+   if(uri.startsWith('/delete/'))sample.files[0].state=state='deleting';
+   if(uri.startsWith('/undo/'))sample.files[0].state='ready';
+   if(uri.startsWith('/cancel/'))sample.files.pop();
+   return route.fulfill({status:state==='deleting'?202:200,json:{state}});
   });
-  await page.goto(role==='sta'?'http://192.168.1.80:8080/#settings':'http://192.168.4.1/');
-  await page.waitForSelector(role==='settings'?'#source:not(:empty)':'#rows tr');
-  const t=await page.evaluate(()=>performance.now());
-  assert.strictEqual(count,2);
-  assert.strictEqual(await page.locator('nav a').count(),role==='sta'?1:2);
-  await page.screenshot({path:'reports/R03/'+role+'-'+width+'.png',fullPage:true});
-  if(role==='settings'){
-   assert.strictEqual(await page.locator('form button').count(),1);
-   assert(await page.isEnabled('#save')&&await page.isChecked('#open')&&await page.isDisabled('#key'));
-   assert((await page.innerText('#source')).includes('WIFI.TXT'));
-   assert.strictEqual(await page.inputValue('#pass'),'');
-   assert.strictEqual(await page.inputValue('#key'),'');
-   await page.selectOption('#mode','dhcp');assert(await page.locator('#staip').isDisabled());
-   await page.selectOption('#mode','static');assert(!(await page.locator('#staip').isDisabled()));
-   await page.selectOption('#mode','dhcp');
-   if(width===1366){
-    await page.uncheck('#open');
-    assert(await page.isEnabled('#key'));
-    await page.fill('#key','DemoTest1');
-    await page.fill('#sta','演示路由器');
-    await page.fill('#pass','DemoTest2');
-   }
-   await page.fill('#admin','demo');
-   await page.click('#save');
-   await page.waitForFunction(()=>document.querySelector('#info').textContent.includes('已保存'));
-   assert.strictEqual(submission.headers['x-nh-open'],width===1366?'0':'1');
-   assert.strictEqual(submission.headers['x-nh-token'],'demo');
-   assert.deepStrictEqual(submission.body.split('\n'),['ExampleNetwork',width===1366?'DemoTest1':'','192.168.4.1','255.255.255.0',width===1366?'演示路由器':'NH-Lab',width===1366?'DemoTest2':'','dhcp','','','']);
-   for(const k of ['#key','#pass','#admin'])assert.strictEqual(await page.inputValue(k),'');
-  }else{
-   assert.strictEqual(await page.locator('tbody a').count(),4);
-   assert.strictEqual(await page.locator('.previewLink').count(),2);
-   for(const index of [0,1]){
+  await page.goto('http://192.168.1.80/');
+  await page.waitForSelector('#rows tr');
+  assert.equal(await page.locator('nav a').count(),1);
+  assert.equal(await page.locator('.previewLink').count(),2);
+  assert.equal(await page.locator('tbody a').count(),4);
+  assert.equal(await page.locator('.remove').count(),4);
+  assert(!html.includes('/settings')&&!html.includes('/api/network'));
+  await page.screenshot({path:'reports/R04/sta-'+width+'.png',fullPage:true});
+  for(const index of [0,1]){
     await page.locator('.previewLink').nth(index).click();
     await page.waitForSelector('#picture:visible');
     assert(await page.evaluate(()=>document.querySelector('#picture').naturalWidth===800));
-    if(index===1)await page.screenshot({path:'reports/R03/preview-'+width+'.png'});
+    if(index===1)await page.screenshot({path:'reports/R04/preview-'+width+'.png'});
     await page.click('#closePreview');
-    await page.waitForSelector('#preview',{state:'hidden'});
     await page.waitForFunction(()=>!document.querySelector('#picture').hasAttribute('src'));
-   }
-   assert.strictEqual(await page.locator('.busy').count(),1);
-   await page.evaluate(()=>row({name:'中文+'.repeat(45)+'.txt',state:'ready',size:35}));
-   assert.strictEqual(await page.locator('tbody script').count(),0);
   }
-  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),role+width+' overflow');
+  page.once('dialog',dialog=>dialog.dismiss());
+  await page.locator('.remove').first().click();
+  assert.equal(requests.length,0);
+  page.on('dialog',dialog=>dialog.accept());
+  await page.locator('.remove').first().click();
+  await page.getByText('撤销',{exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('#info').textContent.includes('已撤销'));
+  await page.setInputFiles('#picker',{name:'测试 +1.jpg',mimeType:'image/jpeg',buffer:jpg});
+  await page.locator('#rows tr').filter({hasText:'测试 +1.jpg'}).locator('.remove').click();
+  await page.waitForFunction(()=>document.querySelector('#info').textContent.includes('已删除'));
+  assert.deepStrictEqual(requests,['/delete/'+sample.files[0].name,'/undo/'+sample.files[0].name,'/upload/测试 +1.jpg','/cancel/a01b2345']);
+  await page.evaluate(()=>row({name:'中文+'.repeat(45)+'.txt',state:'ready',size:35}));
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),width+' overflow');
   assert.deepStrictEqual(errors,[]);
-  console.log(role,width,'PASS mock browser ms',t.toFixed(1),'requests',count);
+  console.log('PASS',width,'preview, upload, delete confirmation, undo, cancel and layout');
   await page.close();
  }
  }finally{await browser.close()}

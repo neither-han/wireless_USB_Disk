@@ -26,13 +26,9 @@ bool utf8(const char *s) {
     }
     return true;
 }
-void defaults_for_device(Network *c, const char id[13]) {
-    *c = (Network){.ip = "192.168.4.1", .mask = "255.255.255.0", .mode = "dhcp"};
-    snprintf(c->ap, sizeof(c->ap), "NH-%.12s", id);
-    memcpy(c->key, id, 12);
-}
 bool reserved_name(const char *s) {
-    if (!strncasecmp(s, "NHCFG", 5) || !strncasecmp(s, "NH~", 3) || !strcasecmp(s, "NHSTAGE.ID"))
+    if (!strncasecmp(s, "NHCFG", 5) || !strncasecmp(s, "NH~", 3) || !strncasecmp(s, "NHSTAG", 6) ||
+        !strncasecmp(s, "NHSTA~", 6))
         return true;
     if (!strcasecmp(s, "System Volume Information") || !strcasecmp(s, "$RECYCLE.BIN"))
         return true;
@@ -115,10 +111,6 @@ static bool host(uint32_t ip, uint32_t m) {
     return m && !(inv & (inv + 1)) && inv >= 3 && (ip & inv) && (ip & inv) != inv && (ip >> 24) > 0 &&
            (ip >> 24) < 224 && (ip >> 24) != 127;
 }
-bool overlaps(uint32_t ip, uint32_t mask, const Network *c) {
-    uint32_t a, m;
-    return !ipv4(c->ip, &a) || !ipv4(c->mask, &m) || !host(ip, mask) || !((a ^ ip) & mask & m);
-}
 static bool password(const char *s) {
     if (strlen(s) < 8 || strlen(s) > 63)
         return false;
@@ -127,21 +119,14 @@ static bool password(const char *s) {
             return false;
     return true;
 }
-bool terminated(const Network *c) {
-#define HAS_END(k) memchr(c->k, 0, sizeof(c->k))
-    return HAS_END(ap) && HAS_END(key) && HAS_END(ip) && HAS_END(mask) && HAS_END(sta) && HAS_END(pass) &&
-           HAS_END(mode) && HAS_END(addr) && HAS_END(netmask) && HAS_END(gw);
-#undef HAS_END
-}
 bool validate(const Network *c) {
     uint32_t a, m, g;
-    if (!*c->ap || !utf8(c->ap) || !utf8(c->sta) || (*c->key && !password(c->key)) || !ipv4(c->ip, &a) ||
-        !ipv4(c->mask, &m) || !host(a, m) || ~m < 15 || (*c->sta ? !password(c->pass) : !!*c->pass))
+    if (!*c->sta || !utf8(c->sta) || !password(c->pass))
         return false;
     if (!strcmp(c->mode, "dhcp"))
         return !*c->addr && !*c->netmask && !*c->gw;
-    return *c->sta && !strcmp(c->mode, "static") && ipv4(c->addr, &a) && ipv4(c->netmask, &m) &&
-           ipv4(c->gw, &g) && host(g, m) && g != a && !((g ^ a) & m) && !overlaps(a, m, c);
+    return !strcmp(c->mode, "static") && ipv4(c->addr, &a) && ipv4(c->netmask, &m) && ipv4(c->gw, &g) &&
+           host(a, m) && host(g, m) && a != g && !((g ^ a) & m);
 }
 bool parse(char *text, size_t n, Network *out) {
     if (!n || n > 1024 || memchr(text, 0, n))
@@ -151,10 +136,9 @@ bool parse(char *text, size_t n, Network *out) {
     if (n >= 3 && !memcmp(p, "\xef\xbb\xbf", 3))
         p += 3;
     Network c = {0};
-    const char *keys[] = {"ssid",     "password", "ip", "netmask", "ssid",
-                          "password", "mode",     "ip", "netmask", "gateway"};
-    char *values[] = {c.ap, c.key, c.ip, c.mask, c.sta, c.pass, c.mode, c.addr, c.netmask, c.gw};
-    const int cap[] = {33, 64, 16, 16, 33, 64, 7, 16, 16, 16};
+    const char *keys[] = {"ssid", "password", "mode", "ip", "netmask", "gateway"};
+    char *values[] = {c.sta, c.pass, c.mode, c.addr, c.netmask, c.gw};
+    const int cap[] = {33, 64, 7, 16, 16, 16};
     int section = -1, flags = 0;
     while (*p) {
         char *line = p, *end = strchr(p, '\n');
@@ -177,7 +161,7 @@ bool parse(char *text, size_t n, Network *out) {
             section = 1;
             continue;
         }
-        if (section == 1 && !strcmp(line, "[sta]")) {
+        if ((section == 0 || section == 1) && !strcmp(line, "[sta]")) {
             section = 2;
             continue;
         }
@@ -185,7 +169,9 @@ bool parse(char *text, size_t n, Network *out) {
         if (!eq || section < 1)
             return false;
         *eq++ = 0;
-        int i = section == 1 ? 0 : 4, stop = section == 1 ? 4 : 10;
+        if (section == 1)
+            continue; // Legacy [ap] section is ignored.
+        int i = 0, stop = 6;
         while (i < stop && strcmp(keys[i], line))
             i++;
         if (i == stop || (flags & (1 << i)) || strlen(eq) >= cap[i])
@@ -193,7 +179,7 @@ bool parse(char *text, size_t n, Network *out) {
         flags |= 1 << i;
         strcpy(values[i], eq);
     }
-    if ((flags & 125) != 125 || !validate(&c))
+    if ((flags & 7) != 7 || !validate(&c))
         return false;
     *out = c;
     return true;

@@ -20,3 +20,6 @@ button:disabled{cursor:default;opacity:.62}.note #save{white-space:nowrap}
 .previewHead{border-bottom:1px solid var(--line);padding-bottom:12px;overflow-wrap:anywhere}.previewHead button{flex:none;color:var(--blue);font-weight:bold;min-height:36px}
 .previewFoot{justify-content:flex-end}.previewLink{margin-right:18px}#picture{width:100%;height:auto;max-height:68dvh;object-fit:contain;margin:12px auto 0;display:block}
 @media(max-width:760px){.previewLink{margin:0;display:flex;justify-content:flex-end;min-height:31px}#preview{padding:10px}.link svg{display:none}.file{padding-right:5px}}
+.remove{margin-left:18px;color:#a43124}
+@media(min-width:761px){th:last-child,td:last-child{width:29%}th:first-child,td:first-child{width:50%}}
+@media(max-width:760px){.remove{display:flex;justify-content:flex-end;margin:0;min-height:32px}td .link{min-height:32px}.previewLink,.remove{margin-left:auto}.mnote{line-height:1.5}}

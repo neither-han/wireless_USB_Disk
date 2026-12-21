@@ -1,4 +1,4 @@
-"""Read-only R03 acceptance checks from a client attached to the selected device network."""
+"""Read-only R04 acceptance checks from a client attached to the selected device network."""
 
 import argparse, hashlib, http.client, json, time, urllib.parse
 from pathlib import Path
@@ -6,8 +6,7 @@ from pathlib import Path
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("url", help="http://<AP-IP> or http://<STA-IP>:8080")
-    p.add_argument("--role", choices=["ap", "sta"], required=True)
+    p.add_argument("url", help="http://<STA-IP>")
     p.add_argument(
         "--remote", help="exact public filename, optionally with subdirectories"
     )
@@ -55,21 +54,24 @@ def main():
             conn.close()
 
     page = get("/")
-    if b"NH WIRELESS DISK" not in page or b"R03" not in page:
-        raise RuntimeError("Expected local NH R03 device")
-    if a.role == "sta":
-        assert b"/settings" not in page and b"/api/network" not in page
-        for item in ("/settings", "/api/network", "/api/sync"):
-            get(item, deny=True)
-    else:
-        assert b"/settings" in page
-        info = json.loads(get("/api/network"))
-        assert not set(info) & {"key", "pass", "password", "admin", "secret"}
+    if b"NH WIRELESS DISK" not in page or b"R04" not in page:
+        raise RuntimeError("Expected local NH R04 device")
+    assert b"/settings" not in page and b"/api/network" not in page
+    for item in (
+        "/settings",
+        "/api/network",
+        "/api/sync",
+        "/files/NHSTAGE.BIN",
+        "/files/nhstag~1.bin",
+    ):
+        get(item, deny=True)
     listing = json.loads(get("/api/files"))
     if not listing["card"]:
         raise RuntimeError("No supported card")
     assert not any(
-        x["name"].upper().startswith(("NHCFG", "WIFI.TXT", "WIFI.BAK", "WIFI.NEW"))
+        x["name"]
+        .upper()
+        .startswith(("NHSTAG", "NHCFG", "WIFI.TXT", "WIFI.BAK", "WIFI.NEW"))
         for x in listing["files"]
     )
     for item in [
@@ -86,7 +88,7 @@ def main():
         get(item, deny=True)
     print(
         "PASS read-only role and reserved path checks",
-        a.role,
+        "STA",
         "stage",
         listing["stage"],
         "USB",

@@ -1,15 +1,14 @@
 // Read-only browser checks. Only use against the local test board.
-// node tests/live_browser.cjs ap http://192.168.4.1 [test-directory]
+// node tests/live_browser.cjs http://192.168.1.80 [test-directory]
 const {chromium} = require('playwright');
 const assert = require('node:assert/strict');
-const [role, address, folder] = process.argv.slice(2);
+const [address, folder] = process.argv.slice(2), role = 'sta';
 let step = 'check arguments';
 (async () => {
   const endpoint = new URL(address);
-  assert(['ap', 'sta'].includes(role));
   assert.equal(endpoint.protocol, 'http:');
   assert(!endpoint.username && !endpoint.password && endpoint.href === endpoint.origin + '/');
-  assert.equal(endpoint.port, role === 'sta' ? '8080' : '');
+  assert.equal(endpoint.port, '');
   assert(/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(endpoint.hostname));
   step = 'launch Chrome';
   const browser = await chromium.launch({
@@ -32,8 +31,8 @@ let step = 'check arguments';
     step = 'load file list';
     await page.goto(endpoint.href);
     await page.waitForSelector('#rows tr');
-    assert.equal(await page.locator('nav a').count(), role === 'sta' ? 1 : 2);
-    assert(!/wifi\.txt|nhcfg/i.test(await page.innerText('#rows')));
+    assert.equal(await page.locator('nav a').count(), 1);
+    assert(!/wifi\.txt|nhcfg|nhstage/i.test(await page.innerText('#rows')));
     if (folder) {
       step = 'open test directory';
       await page.locator('#rows .file').getByRole('button', {name: folder, exact: true}).click();
@@ -66,18 +65,6 @@ let step = 'check arguments';
     }
     if (folder) assert(seen.has('JPG') && seen.has('PNG'));
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    if (role === 'ap') {
-      step = 'read settings';
-      await page.locator('nav a[href="/settings"]').click();
-      await page.waitForSelector('#source:not(:empty)');
-      assert.equal(await page.locator('#settings button').count(), 1);
-      assert.equal(await page.inputValue('#key'), '');
-      assert.equal(await page.inputValue('#pass'), '');
-      assert.equal(await page.inputValue('#ip'), endpoint.hostname);
-      assert.equal(await page.isChecked('#open'), await page.isDisabled('#key'));
-      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      console.log('PASS AP settings, no prefilled password, single action');
-    }
     assert.equal(errors, 0);
     console.log('PASS', role, '360px, route visibility and layout');
   } finally {

@@ -4,12 +4,9 @@
 #include "esp_heap_caps.h"
 #include <ctype.h>
 #include <stdlib.h>
-static SemaphoreHandle_t exclusive;
-static uint32_t issued;
-static char csrf[33];
-extern const uint8_t ap_html[] asm("_binary_ap_html_start");
+SemaphoreHandle_t exclusive;
+static char nonce[33];
 extern const uint8_t sta_html[] asm("_binary_sta_html_start");
-extern const uint8_t settings_html[] asm("_binary_settings_html_start");
 static esp_err_t error(httpd_req_t *r, int code) {
     const char *s;
     switch (code) {
@@ -61,19 +58,14 @@ static bool header(httpd_req_t *r, const char *key, const char *value) {
     char buf[96];
     return httpd_req_get_hdr_value_str(r, key, buf, sizeof(buf)) == ESP_OK && !strcmp(buf, value);
 }
-static bool ap_host(httpd_req_t *r) {
-    char host[24];
-    snprintf(host, sizeof(host), "%s:80", active.ip);
-    return header(r, "Host", active.ip) || header(r, "Host", host);
-}
-static bool authorize(httpd_req_t *r) {
-    char origin[48];
-    snprintf(origin, sizeof(origin), "http://%s", active.ip);
-    if (!csrf[0] || now_ms() - issued > 300000 || !header(r, "Origin", origin) || !ap_host(r) ||
-        !header(r, "X-NH-Token", csrf) || !header(r, "X-NH-Admin", admin_key))
+static bool write_allowed(httpd_req_t *r, Endpoint *ep) {
+    char ip[16], origin[40], host[24];
+    if (!get_address(ep, ip))
         return false;
-    csrf[0] = 0;
-    return true;
+    snprintf(origin, sizeof(origin), "http://%s", ip);
+    snprintf(host, sizeof(host), "%s:80", ip);
+    return (header(r, "Host", ip) || header(r, "Host", host)) && header(r, "Origin", origin) &&
+           header(r, "X-NH-Token", nonce);
 }
 static void json_string(char *dst, const char *s) {
     while (*s) {
@@ -82,76 +74,6 @@ static void json_string(char *dst, const char *s) {
         *dst++ = *s++;
     }
     *dst = 0;
-}
-static esp_err_t network_info(httpd_req_t *r) {
-    char a[66], s[66], ip[16] = {0};
-    json_string(a, active.ap);
-    json_string(s, active.sta);
-    get_address(&endpoints[1], ip);
-    for (int i = 0; i < 4; i++)
-        sprintf(csrf + i * 8, "%08lx", (unsigned long)random_id());
-    issued = now_ms();
-    snprintf((char *)data_buf, CHUNK,
-             "{\"ap\":\"%s\",\"ip\":\"%s\",\"mask\":\"%s\",\"sta\":\"%s\",\"mode\":\"%s\",\"addr\":\"%s\","
-             "\"netmask\":\"%s\",\"gw\":\"%s\",\"actual\":\"%s\",\"connection\":\"%s\",\"source\":\"%s\","
-             "\"status\":\"%s\",\"token\":\"%s\",\"stage\":%s,\"editable\":%s,\"open\":%s,\"savedPass\":%s}",
-             a, active.ip, active.mask, s, active.mode, active.addr, active.netmask, active.gw, ip,
-             station_state(), source, config_status, csrf, staged ? "true" : "false",
-             can_configure() ? "true" : "false", *active.key ? "false" : "true",
-             *active.pass ? "true" : "false");
-    return httpd_resp_sendstr(r, (char *)data_buf);
-}
-static esp_err_t change(httpd_req_t *r) {
-    if (!authorize(r))
-        return error(r, 403);
-    bool open = header(r, "X-NH-Open", "1");
-    if (!header(r, "X-NH-Open", "0") && !open)
-        return error(r, 400);
-    if (!r->content_len || r->content_len > 768 ||
-        (!header(r, "Content-Type", "text/plain") && !header(r, "Content-Type", "text/plain;charset=UTF-8")))
-        return error(r, 400);
-    char body[769];
-    int p = 0;
-    while (p < r->content_len) {
-        int n = httpd_req_recv(r, body + p, r->content_len - p);
-        if (n <= 0)
-            return error(r, 408);
-        p += n;
-    }
-    if (memchr(body, 0, p))
-        return error(r, 400);
-    body[p] = 0;
-    Network next = active;
-    char *v[] = {next.ap,   next.key,  next.ip,   next.mask,    next.sta,
-                 next.pass, next.mode, next.addr, next.netmask, next.gw};
-    const int cap[] = {33, 64, 16, 16, 33, 64, 7, 16, 16, 16};
-    char *field = body;
-    for (int i = 0; i < 10; i++) {
-        char *line = strchr(field, '\n');
-        if ((i < 9) != !!line)
-            return error(r, 400);
-        if (line)
-            *line = 0;
-        if (strlen(field) >= cap[i] || !utf8(field))
-            return error(r, 400);
-        if (*field || (i != 1 && i != 5))
-            strcpy(v[i], field);
-        if (line)
-            field = line + 1;
-    }
-    if (open)
-        memset(next.key, 0, sizeof(next.key));
-    else if (!*next.key)
-        return error(r, 400);
-    if (!*next.sta)
-        memset(next.pass, 0, sizeof(next.pass));
-    int status = queue_config(&next);
-    if (status == 200)
-        return httpd_resp_sendstr(r, "{\"state\":\"unchanged\"}");
-    if (status != 202)
-        return error(r, status);
-    httpd_resp_set_status(r, "202 Accepted");
-    return httpd_resp_sendstr(r, "{\"state\":\"pending\"}");
 }
 typedef struct {
     httpd_req_t *req;
@@ -179,17 +101,24 @@ static esp_err_t listing(httpd_req_t *r, Endpoint *side, const char *uri) {
         return res.started ? ESP_FAIL : error(r, code);
     if (!get_address(side, ip))
         return ESP_FAIL;
+    unsigned epoch = version_id();
     snprintf(tail, sizeof(tail),
-             "%s],\"ip\":\"%s\",\"port\":%u,\"card\":%s,\"usb\":%s,\"stage\":%s,\"free\":%llu}",
+             "%s],\"ip\":\"%s\",\"port\":%u,\"card\":%s,\"usb\":%s,\"stage\":%s,\"free\":%llu,\"token\":\"%"
+             "s\",\"epoch\":%u}",
              res.started ? "" : "{\"files\":[", ip, side->port, available ? "true" : "false",
-             usb_attached() ? "true" : "false", staged ? "true" : "false", (unsigned long long)space_left());
+             usb_attached() ? "true" : "false", staged ? "true" : "false", (unsigned long long)space_left(),
+             nonce, epoch);
     if (httpd_resp_sendstr_chunk(r, tail) != ESP_OK)
         return ESP_FAIL;
     return httpd_resp_send_chunk(r, NULL, 0);
 }
-static int receive(void *ctx, uint8_t *buf, int n) { return httpd_req_recv(ctx, (char *)buf, n); }
+static int receive(void *ctx, uint8_t *buf, int n) {
+    activity(true);
+    return httpd_req_recv(ctx, (char *)buf, n);
+}
 static int transmit(void *ctx, uint8_t *buf, int n) {
     Response *res = ctx;
+    activity(true);
     res->started = true;
     return httpd_resp_send_chunk(res->req, (char *)buf, n) == ESP_OK ? n : -1;
 }
@@ -242,9 +171,24 @@ static esp_err_t route(httpd_req_t *r, Endpoint *ep) {
     const char *u = r->uri;
     bool get = r->method == HTTP_GET;
     httpd_resp_set_type(r, "application/json");
-    if (ep->ap) {
-        if (!strcmp(u, "/api/network"))
-            return !ap_host(r) ? error(r, 403) : get ? network_info(r) : change(r);
+    if (!get && !write_allowed(r, ep))
+        return error(r, 403);
+    if (!get && (!strncmp(u, "/delete/", 8) || !strncmp(u, "/cancel/", 8) || !strncmp(u, "/undo/", 6))) {
+        bool pending = !strncmp(u, "/cancel/", 8), undo = !strncmp(u, "/undo/", 6);
+        char path[PATH_LEN], epoch[16];
+        if (r->content_len || !header(r, "X-NH-Confirm", "delete") ||
+            !decode(u + (undo ? 6 : 8), path, false))
+            return error(r, 403);
+        unsigned version = usb_version();
+        snprintf(epoch, sizeof(epoch), "%u", version);
+        if (!pending && !undo && !header(r, "X-NH-Version", epoch))
+            return error(r, 409);
+        int status = undo ? cancel_delete(path) : remove_file(path, pending, version);
+        if (status != 200 && status != 202)
+            return error(r, status);
+        if (status == 202)
+            httpd_resp_set_status(r, "202 Accepted");
+        return httpd_resp_sendstr(r, status == 202 ? "{\"state\":\"deleting\"}" : "{\"state\":\"removed\"}");
     }
     if (get && !strcmp(u, "/api/files"))
         return listing(r, ep, "");
@@ -274,50 +218,57 @@ static esp_err_t handler(httpd_req_t *r) {
     httpd_resp_set_hdr(r, "Referrer-Policy", "no-referrer");
     if (strchr(r->uri, '?') || strchr(r->uri, '#'))
         return error(r, 400);
-    bool settings = ep->ap && !strcmp(r->uri, "/settings");
-    if (r->method == HTTP_GET && (settings || !strcmp(r->uri, "/"))) {
+    if (r->method == HTTP_GET && !strcmp(r->uri, "/")) {
         httpd_resp_set_type(r, "text/html; charset=utf-8");
-        return httpd_resp_sendstr(r, (const char *)(settings ? settings_html : ep->ap ? ap_html : sta_html));
+        return httpd_resp_sendstr(r, (const char *)sta_html);
     }
     if (xSemaphoreTake(exclusive, 0) != pdTRUE)
         return error(r, 503);
+    uint32_t start = now_ms();
     esp_err_t result = route(r, ep);
     xSemaphoreGive(exclusive);
-    ESP_LOGI("http", "min_internal=%u largest=%u stack=%u max_sd_write_us=%lu",
+    ESP_LOGI("http", "min_internal=%u largest=%u stack=%u max_sd_write_us=%lu request_ms=%lu",
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-             (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned long)worst_us);
+             (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned long)worst_us,
+             (unsigned long)(now_ms() - start));
+    if (now_ms() - start > 150)
+        transfer_stats();
     return result;
 }
 static void keep_static(void *ctx) {}
-void serve(Endpoint *ep) {
-    if (!exclusive)
-        exclusive = xSemaphoreCreateMutex();
+bool serve(Endpoint *ep) {
+    for (int i = 0; i < 4; i++)
+        sprintf(nonce + i * 8, "%08lx", (unsigned long)random_id());
     if (!exclusive || esp_netif_get_netif_impl_name(ep->net, ep->iface.ifr_name) != ESP_OK ||
         !ep->iface.ifr_name[0])
-        return;
+        return false;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.if_name = &ep->iface;
     config.server_port = ep->port;
-    config.ctrl_port = ep->ap ? 32768 : 32769;
+    config.ctrl_port = 32769;
     config.global_user_ctx = ep;
     config.global_user_ctx_free_fn = keep_static;
     config.open_fn = accept_client;
-    config.stack_size = 14336;
+    config.stack_size = 16384;
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;
     config.task_priority = 4;
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.recv_wait_timeout = 20;
+    config.recv_wait_timeout = 30;
     config.send_wait_timeout = 20;
     httpd_handle_t hd = NULL;
     if (httpd_start(&hd, &config) != ESP_OK) {
         ESP_LOGE("http", "Interface binding failed");
-        return;
+        return false;
     }
     httpd_uri_t uri = {.uri = "/*", .handler = handler, .method = HTTP_GET, .user_ctx = ep};
     esp_err_t result = httpd_register_uri_handler(hd, &uri);
     uri.method = HTTP_POST;
-    if (result != ESP_OK || httpd_register_uri_handler(hd, &uri) != ESP_OK)
+    if (result != ESP_OK || httpd_register_uri_handler(hd, &uri) != ESP_OK) {
         httpd_stop(hd);
+        return false;
+    }
+    ESP_LOGI("R04", "HTTP STA ready on port 80");
+    return true;
 }

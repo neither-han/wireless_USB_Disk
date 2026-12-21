@@ -9,7 +9,17 @@
 #include "tusb.h"
 #include <stdatomic.h>
 static sdmmc_card_t card;
-void card_identity(char hex[65]) { digest(&card.cid, sizeof(card.cid), hex); }
+static uint64_t blocks_read, read_us;
+static atomic_uint usb_write_bytes, writes, max_write;
+void transfer_stats(void) {
+    bus_lock(false);
+    uint64_t bytes = blocks_read * 512, us = read_us;
+    bus_unlock();
+    ESP_LOGI("R04", "read_bytes=%llu sd_read_us=%llu usb_wr_bytes=%lu writes=%lu peak=%lu",
+             (unsigned long long)bytes, (unsigned long long)us, (unsigned long)usb_write_bytes,
+             (unsigned long)writes, (unsigned long)max_write);
+}
+
 static SemaphoreHandle_t mutex;
 static atomic_bool usb_wait;
 static bool ejected, installed;
@@ -31,6 +41,10 @@ bool hw_rw(uint32_t lba, void *buf, uint32_t n, bool wr) {
     int64_t start = esp_timer_get_time();
     esp_err_t r = wr ? sdmmc_write_sectors(&card, buf, lba, n) : sdmmc_read_sectors(&card, buf, lba, n);
     uint32_t elapsed = esp_timer_get_time() - start;
+    if (!wr && r == ESP_OK) {
+        blocks_read += n;
+        read_us += elapsed;
+    }
     if (wr && elapsed > worst_us)
         worst_us = elapsed;
     return r == ESP_OK;
@@ -48,20 +62,34 @@ bool card_init(void) {
     mutex = xSemaphoreCreateMutex();
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot.width = 1;
+    slot.width = 4;
+    slot.d1 = CONFIG_NH_D1;
+    slot.d2 = CONFIG_NH_D2;
+    slot.d3 = CONFIG_NH_D3;
+#if CONFIG_NH_SD_FAST
+    host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+#endif
     slot.clk = CONFIG_NH_CLK;
     slot.cmd = CONFIG_NH_CMD;
     slot.d0 = CONFIG_NH_D0;
-    return mutex && host.init() == ESP_OK && sdmmc_host_init_slot(host.slot, &slot) == ESP_OK &&
-           sdmmc_card_init(&host, &card) == ESP_OK && card.csd.sector_size == 512 &&
-           disk_start(card.csd.capacity);
+    if (!mutex || host.init() != ESP_OK || sdmmc_host_init_slot(host.slot, &slot) != ESP_OK)
+        return false;
+    esp_err_t err = sdmmc_card_init(&host, &card);
+    if (err != ESP_OK && host.max_freq_khz > SDMMC_FREQ_DEFAULT) {
+        host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+        err = sdmmc_card_init(&host, &card);
+    }
+    if (err != ESP_OK || card.csd.sector_size != 512)
+        return false;
+    ESP_LOGI("R04", "SDMMC width=%d clock=%d kHz", sdmmc_host_get_slot_width(host.slot), card.real_freq_khz);
+    return disk_start(card.csd.capacity);
 }
 void install_usb(void) {
     give_to_usb();
     static char serial[13];
     static const char *strings[] = {"\x09\x04", "NH", "Wireless Disk", serial, "SD Storage"};
     uint8_t mac[6];
-    if (esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP) != ESP_OK)
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK)
         return;
     for (int i = 0; i < 6; i++)
         sprintf(serial + 2 * i, "%02X", mac[i]);
@@ -75,7 +103,7 @@ void tud_mount_cb(void) { ejected = false; }
 void tud_msc_inquiry_cb(uint8_t lun, uint8_t vendor[8], uint8_t product[16], uint8_t rev[4]) {
     memcpy(vendor, "NH      ", 8);
     memcpy(product, "Wireless Disk   ", 16);
-    memcpy(rev, "0200", 4);
+    memcpy(rev, "0400", 4);
 }
 bool tud_msc_test_unit_ready_cb(uint8_t lun) {
     if (lun || ejected || !capacity()) {
@@ -109,6 +137,13 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power, bool start, bool load_eje
 static int32_t transfer(uint8_t lun, uint32_t lba, uint32_t off, void *buf, uint32_t n, bool wr) {
     if (!tud_msc_test_unit_ready_cb(lun))
         return -1;
+    if (wr) {
+        writes++;
+        usb_write_bytes += n;
+        if (n > max_write)
+            max_write = n;
+    }
+    activity(false);
     if (usb_blocks(lba, off, buf, n, wr))
         return n;
     tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, wr ? 0x0c : 0x11, 0);
