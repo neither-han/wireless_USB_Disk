@@ -1,7 +1,7 @@
 #include "nh.h"
+#include <ctype.h>
 #include <stdlib.h>
 #include <strings.h>
-#include <ctype.h>
 bool utf8(const char *s) {
     const uint8_t *p = (const uint8_t *)s;
     while (*p) {
@@ -27,6 +27,8 @@ bool utf8(const char *s) {
     return true;
 }
 bool reserved_name(const char *s) {
+    if (!strncasecmp(s, "NHUP", 4) && strlen(s) == 12 && !strcasecmp(s + 8, ".TMP"))
+        return true;
     if (!strncasecmp(s, "NHCFG", 5) || !strncasecmp(s, "NH~", 3) || !strncasecmp(s, "NHSTAG", 6) ||
         !strncasecmp(s, "NHSTA~", 6))
         return true;
@@ -165,12 +167,27 @@ bool parse(char *text, size_t n, Network *out) {
             section = 2;
             continue;
         }
+        if (section == 2 && !strcmp(line, "[web]")) {
+            section = 3;
+            continue;
+        }
         char *eq = strchr(line, '=');
         if (!eq || section < 1)
             return false;
         *eq++ = 0;
         if (section == 1)
             continue; // Legacy [ap] section is ignored.
+        if (section == 3) {
+            int bit = !strcmp(line, "allow_upload") ? 64 : !strcmp(line, "allow_delete") ? 128 : 0;
+            if (!bit || (flags & bit) || (strcmp(eq, "0") && strcmp(eq, "1")))
+                return false;
+            flags |= bit;
+            if (bit == 64)
+                c.upload = *eq == '1';
+            else
+                c.delete_files = *eq == '1';
+            continue;
+        }
         int i = 0, stop = 6;
         while (i < stop && strcmp(keys[i], line))
             i++;

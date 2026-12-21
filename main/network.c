@@ -1,10 +1,10 @@
 #include "device.h"
-#include "esp_wifi.h"
 #include "esp_event.h"
+#include "esp_wifi.h"
 #include "lwip/inet.h"
 #include "lwip/opt.h"
 #if IP_FORWARD || LWIP_IPV6 || LWIP_IPV6_FORWARD || defined(CONFIG_LWIP_IPV4_NAPT)
-#error R04 requires isolated IPv4-only networks
+#error R05 requires isolated IPv4-only networks
 #endif
 
 static Endpoint station = {.port = 80};
@@ -31,7 +31,7 @@ static void events(void *arg, esp_event_base_t base, int32_t id, void *data) {
             return;
         connected = true;
         joining = false;
-        ESP_LOGI("R04", "STA " IPSTR ":80", IP2STR(&ev->ip_info.ip));
+        ESP_LOGI("R05", "STA " IPSTR ":80", IP2STR(&ev->ip_info.ip));
     } else if (id == IP_EVENT_STA_LOST_IP) {
         connected = false;
         joining = false;
@@ -91,19 +91,30 @@ void start_network(void) {
     bool listening = false;
     uint32_t retry = 0, delay = 1000;
     for (;;) {
+        if (xSemaphoreTake(exclusive, 0) == pdTRUE) {
+            expire_transfer();
+            xSemaphoreGive(exclusive);
+        }
         unsigned epoch = usb_version();
-        if (available && epoch != checked && usb_quiet() && xSemaphoreTake(exclusive, 0) == pdTRUE) {
+        if (available && epoch != checked && !(epoch & 1) && (!checked || usb_quiet()) &&
+            xSemaphoreTake(exclusive, 0) == pdTRUE) {
+            if (transfer_active()) {
+                xSemaphoreGive(exclusive);
+                vTaskDelay(pdMS_TO_TICKS(250));
+                continue;
+            }
             Network cfg;
             if (!read_network(&cfg) || epoch != usb_version()) {
                 candidate_epoch = 0;
             } else if (candidate_epoch != epoch || memcmp(&candidate, &cfg, sizeof(cfg))) {
                 candidate = cfg;
                 candidate_epoch = epoch;
-            } else if (!memcmp(&active, &cfg, sizeof(cfg)) || configure(&cfg)) {
+            } else if (!memcmp(&active.sta, &cfg.sta, sizeof(cfg) - offsetof(Network, sta)) ||
+                       configure(&cfg)) {
                 checked = epoch;
                 delay = 1000;
                 retry = now_ms();
-                ESP_LOGI("R04", "STA configuration verified");
+                ESP_LOGI("R05", "STA configuration verified");
             }
             xSemaphoreGive(exclusive);
         }

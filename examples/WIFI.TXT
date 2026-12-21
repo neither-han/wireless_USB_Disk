@@ -6,3 +6,7 @@ mode=dhcp
 ip=
 netmask=
 gateway=
+
+[web]
+allow_upload=0
+allow_delete=0

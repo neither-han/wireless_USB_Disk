@@ -1,5 +1,5 @@
 idf_component_register(SRCS "app_main.c" "policy.c" "volume.c" "files.c" "config.c" "media.c" "network.c" "server.c"
-    EMBED_TXTFILES "${CMAKE_CURRENT_BINARY_DIR}/sta.html"
+    EMBED_TXTFILES "${CMAKE_CURRENT_BINARY_DIR}/sta.html" "${PROJECT_DIR}/web/upload.html"
     INCLUDE_DIRS "."
     PRIV_REQUIRES esp_driver_gpio esp_tinyusb tinyusb esp_driver_sdmmc sdmmc fatfs esp_wifi esp_http_server nvs_flash esp_timer mbedtls esp_netif esp_event esp_hw_support)
 idf_build_get_property(python PYTHON)

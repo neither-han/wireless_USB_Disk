@@ -83,6 +83,11 @@ typedef struct {
   uint8_t add_sense_code;
   uint8_t add_sense_qualifier;
 
+#if CONFIG_NH_DOUBLE
+  bool bank;
+  bool write_error;
+  int32_t prefetched;
+#endif
   bool pending_io; // pending async IO
 }mscd_interface_t;
 
@@ -90,7 +95,21 @@ static mscd_interface_t _mscd_itf;
 
 CFG_TUD_MEM_SECTION static struct {
   TUD_EPBUF_DEF(buf, CFG_TUD_MSC_EP_BUFSIZE);
+#if CONFIG_NH_DOUBLE
+  TUD_EPBUF_DEF(other, CFG_TUD_MSC_EP_BUFSIZE);
+#endif
 } _mscd_epbuf;
+
+// Called only on the USB event task, behind any already queued transfers.
+bool nh_msc_between_commands(void) {
+  return _mscd_itf.stage == MSC_STAGE_CMD && !_mscd_itf.pending_io;
+}
+
+#if CONFIG_NH_DOUBLE
+static uint8_t *msc_bank(bool bank) {
+  return bank ? _mscd_epbuf.other : _mscd_epbuf.buf;
+}
+#endif
 
 TU_VERIFY_STATIC(CFG_TUD_MSC_EP_BUFSIZE >= 64, "CFG_TUD_MSC_EP_BUFSIZE must be at least 64");
 
@@ -496,6 +515,11 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
       }
 
       memcpy(p_cbw, _mscd_epbuf.buf, sizeof(msc_cbw_t));
+#if CONFIG_NH_DOUBLE
+      p_msc->bank = false;
+      p_msc->prefetched = 0;
+      p_msc->write_error = false;
+#endif
 
       TU_LOG_DRV("  SCSI Command [Lun%u]: %s\r\n", p_cbw->lun, tu_lookup_find(&_msc_scsi_cmd_table, p_cbw->command[0]));
       // TU_LOG_MEM(CFG_TUD_MSC_LOG_LEVEL, p_cbw, xferred_bytes, 2);
@@ -581,6 +605,10 @@ bool mscd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t event, uint32_t
     case MSC_STAGE_DATA:
       TU_LOG_DRV("  SCSI Data [Lun%u]\r\n", p_cbw->lun);
       TU_ASSERT(xferred_bytes <= CFG_TUD_MSC_EP_BUFSIZE); // sanity check to avoid buffer overflow
+      if (event != XFER_RESULT_SUCCESS) {
+        fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+        break;
+      }
       // TU_LOG_MEM(CFG_TUD_MSC_LOG_LEVEL, _mscd_epbuf.buf, xferred_bytes, 2);
 
       if (SCSI_CMD_READ_10 == p_cbw->command[0]) {
@@ -860,6 +888,25 @@ static void proc_read10_cmd(mscd_interface_t* p_msc) {
   // remaining bytes capped at class buffer
   int32_t nbytes = (int32_t)tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_cbw->total_bytes - p_msc->xferred_len);
 
+#if CONFIG_NH_DOUBLE
+  // Synchronous callbacks in this project. Prefetch only inside the current SCSI command.
+  int32_t current = p_msc->prefetched;
+  if (!current)
+    current = tud_msc_read10_cb(p_cbw->lun, lba, offset, msc_bank(p_msc->bank), nbytes);
+  if (current != nbytes) {
+    fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+    return;
+  }
+  TU_ASSERT(usbd_edpt_xfer(p_msc->rhport, p_msc->ep_in, msc_bank(p_msc->bank), (uint16_t)nbytes, false),);
+  p_msc->bank = !p_msc->bank;
+  uint32_t pos = p_msc->xferred_len + (uint32_t)nbytes;
+  if (pos < p_cbw->total_bytes) {
+    uint32_t count = tu_min32(CFG_TUD_MSC_EP_BUFSIZE, p_cbw->total_bytes - pos);
+    p_msc->prefetched = tud_msc_read10_cb(p_cbw->lun, rdwr10_get_lba(p_cbw->command) + pos / block_sz,
+                                         pos % block_sz, msc_bank(p_msc->bank), count);
+  }
+  return;
+#endif
   p_msc->pending_io = true;
   nbytes = tud_msc_read10_cb(p_cbw->lun, lba, offset, _mscd_epbuf.buf, (uint32_t)nbytes);
   if (nbytes != TUD_MSC_RET_ASYNC) {
@@ -920,6 +967,32 @@ static void proc_write10_host_data(mscd_interface_t* p_msc, uint32_t xferred_byt
   uint32_t const lba = rdwr10_get_lba(p_cbw->command) + (p_msc->xferred_len / block_sz);
   uint32_t const offset = p_msc->xferred_len % block_sz;
 
+#if CONFIG_NH_DOUBLE
+  // Arm the alternate DMA bank before blocking on the SD card. Only this task
+  // consumes completion events. Drain an already armed OUT if a media write fails.
+  uint32_t left = p_cbw->total_bytes - p_msc->xferred_len;
+  if (!xferred_bytes || xferred_bytes != tu_min32(CFG_TUD_MSC_EP_BUFSIZE, left) || p_msc->write_error) {
+    fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+    return;
+  }
+  uint8_t *data = msc_bank(p_msc->bank);
+  p_msc->bank = !p_msc->bank;
+  left -= xferred_bytes;
+  if (left && !usbd_edpt_xfer(p_msc->rhport, p_msc->ep_out, msc_bank(p_msc->bank),
+                              (uint16_t)tu_min32(CFG_TUD_MSC_EP_BUFSIZE, left), false)) {
+    fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+    return;
+  }
+  int32_t written = tud_msc_write10_cb(p_cbw->lun, lba, offset, data, xferred_bytes);
+  if (written != (int32_t)xferred_bytes) {
+    p_msc->write_error = true;
+    if (!left) fail_scsi_op(p_msc, MSC_CSW_STATUS_FAILED);
+    return;
+  }
+  p_msc->xferred_len += xferred_bytes;
+  if (!left) p_msc->stage = MSC_STAGE_STATUS;
+  return;
+#endif
   p_msc->pending_io = true;
   int32_t nbytes =  tud_msc_write10_cb(p_cbw->lun, lba, offset, _mscd_epbuf.buf, xferred_bytes);
   if (nbytes != TUD_MSC_RET_ASYNC) {

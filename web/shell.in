@@ -2,6 +2,7 @@
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NH 无线 U 盘 · @title@</title><link rel="icon" href="data:,">
 <style>@style@
+[hidden]{display:none!important}
 .path{overflow-wrap:anywhere;flex-wrap:wrap}.path i{flex:none}.path button{color:var(--blue)}.file button{text-align:left;overflow-wrap:anywhere}.tag{overflow:hidden}
 @media(max-width:420px){.art{transform:scale(.49);margin-left:-99px}.head h1{font-size:35px}.network{margin-left:auto}.id{gap:8px}.id span{padding-left:8px}}
 </style>
@@ -10,11 +11,11 @@
 <div class="head"><div><div class="kicker">@kicker@</div><h1>@title@</h1></div><div class="art" aria-hidden="true"></div></div>
 @body@
 <output id="info" aria-live="polite"></output>
-<footer><span>NH WIRELESS DISK　/　R04</span><span>@foot@</span></footer>
+<footer><span>NH WIRELESS DISK　/　R05</span><span>@foot@</span></footer>
 </main>
 <script>
 const $=k=>document.getElementById(k),tell=s=>$('info').textContent=s;
 $('addr').textContent=location.host;
-const error=n=>({400:'请检查输入内容。',403:'操作未授权或请求已过期，请刷新后重试。',404:'找不到文件，请刷新。',408:'传输超时，请重试。',409:'同名冲突、文件正在写入或有待处理任务，请刷新。',413:'仅支持 1 字节到 256 MiB 的文件。',507:'暂存区空间不足或写入失败。',503:'设备忙或存储不可用，请稍后重试。'}[n]||'传输失败，请检查连接后重试。');
+const error=n=>({400:'请检查输入内容。',403:'操作未授权或请求已过期，请刷新后重试。',404:'找不到文件，请刷新。',408:'传输超时，请重试。',409:'同名冲突、文件正在写入或有待处理任务，请刷新。',423:"USB 正忙，请在仪器结束读写后重试。",413:'文件为空或超过 FAT32 单文件上限。',507:'SD 卡空间不足或写入失败。',503:'设备忙或存储不可用，请稍后重试。'}[n]||'传输失败，请检查连接后重试。');
 @script@
 </script></html>

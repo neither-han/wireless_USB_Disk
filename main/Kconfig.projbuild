@@ -1,30 +1,103 @@
-menu "NH wireless disk"
+menu "NH Wireless USB Disk"
+menu "MINI hardware"
 config NH_CLK
     int "SDMMC CLK GPIO"
+    range 0 48
     default 36
 config NH_CMD
     int "SDMMC CMD GPIO"
+    range 0 48
     default 35
 config NH_D0
     int "SDMMC DAT0 GPIO"
+    range 0 48
     default 37
 config NH_D1
     int "SDMMC DAT1 GPIO"
+    range 0 48
     default 38
 config NH_D2
     int "SDMMC DAT2 GPIO"
+    range 0 48
     default 33
 config NH_D3
     int "SDMMC DAT3 GPIO"
+    range 0 48
     default 34
 config NH_SD_FAST
     bool "Try 40 MHz SD high-speed first"
     default y
+config NH_FOUR_BIT
+    bool "Use four data lines (disable for 1-bit)"
+    default y
+config NH_STORAGE_LED
+    int "Storage LED GPIO"
+    range 0 48
+    default 1
+config NH_NETWORK_LED
+    int "Network LED GPIO"
+    range 0 48
+    default 2
+config NH_LED_LOW
+    bool "Active-low LEDs"
+    default n
+endmenu
+menu "USB MSC"
+config NH_DOUBLE
+    bool "Pipeline two DMA buffers (size per buffer in TinyUSB MSC FIFO size)"
+    default y
+config NH_USB_IDLE_MS
+    int "Quiet time after USB data access (ms)"
+    range 1000 60000
+    default 3000
+endmenu
+menu "File transfers"
+config NH_USE_PSRAM
+    bool "Use PSRAM for HTTP buffers"
+    depends on SPIRAM
+    default y
 config NH_PIPELINE
-    bool "Overlap SD read and HTTP transmission"
+    bool "Overlap download with SD read"
     default y
 config NH_CHUNK_KB
-    int "HTTP buffer KiB"
-    range 8 16
+    int "HTTP download block (KiB)"
+    range 4 128 if NH_USE_PSRAM
+    default 64 if NH_USE_PSRAM
+    range 4 32
     default 16
+config NH_UPLOAD_KB
+    int "HTTP upload block (KiB)"
+    range 4 128 if NH_USE_PSRAM
+    default 64 if NH_USE_PSRAM
+    range 4 16
+    default 16
+config NH_UPLOAD_COUNT
+    int "Upload ring buffer blocks"
+    range 2 16 if NH_USE_PSRAM
+    default 8 if NH_USE_PSRAM
+    range 2 4
+    default 2
+config NH_DMA_KB
+    int "SDMMC maximum transfer per FatFs operation (KiB)"
+    range 4 32
+    default 16
+config NH_RAM_RESERVE
+    int "Internal heap reserve after buffer allocation (KiB)"
+    range 32 120
+    default 64
+config NH_FALLBACK
+    bool "Allow bounded internal RAM fallback"
+    depends on NH_USE_PSRAM
+    default y
+config NH_READBACK
+    bool "Verify SHA-256 by rereading before rename"
+    default n
+config NH_TIMEOUT
+    int "Transfer inactivity timeout (s)"
+    range 5 180
+    default 30
+endmenu
+config NH_STATS
+    bool "Log HTTP, USB, SD latency and heap statistics"
+    default y
 endmenu

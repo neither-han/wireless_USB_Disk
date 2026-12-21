@@ -1,7 +1,7 @@
 #include "device.h"
+#include "driver/gpio.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
-#include "driver/gpio.h"
 #include "psa/crypto.h"
 
 static atomic_uint last_transfer[2];
@@ -15,8 +15,12 @@ static void lights(void *arg) {
                     : !online()                  ? (t / 500) & 1
                     : t - last_transfer[1] < 180 ? blink
                                                  : true;
-        gpio_set_level(GPIO_NUM_1, disk);
-        gpio_set_level(GPIO_NUM_2, wifi);
+#if CONFIG_NH_LED_LOW
+        disk = !disk;
+        wifi = !wifi;
+#endif
+        gpio_set_level(CONFIG_NH_STORAGE_LED, disk);
+        gpio_set_level(CONFIG_NH_NETWORK_LED, wifi);
         vTaskDelay(pdMS_TO_TICKS(60));
     }
 }
@@ -24,20 +28,24 @@ void app_main(void) {
     if (psa_crypto_init() != PSA_SUCCESS)
         return;
     if (nvs_flash_init() != ESP_OK)
-        ESP_LOGW("R04", "NVS unavailable, no erase attempted");
-    const gpio_config_t leds = {.pin_bit_mask = (1ULL << 1) | (1ULL << 2), .mode = GPIO_MODE_OUTPUT};
+        ESP_LOGW("R05", "NVS unavailable, no erase attempted");
+    const gpio_config_t leds = {.pin_bit_mask =
+                                    (1ULL << CONFIG_NH_STORAGE_LED) | (1ULL << CONFIG_NH_NETWORK_LED),
+                                .mode = GPIO_MODE_OUTPUT};
     ESP_ERROR_CHECK(gpio_config(&leds));
     exclusive = xSemaphoreCreateMutex();
     if (card_init()) {
-        // Commit only before USB is exposed, after a real power-on and clean shutdown.
-        if (staged && clean_public && esp_reset_reason() == ESP_RST_POWERON) {
-            apply_deletes();
-            merge_jobs(UINT64_MAX);
-        }
+        unsigned pending = orphan_count();
+        if (pending)
+            ESP_LOGW("R05", "Found %u possible interrupted uploads. Inspect via USB.", pending);
     }
     install_usb();
-    ESP_LOGI("R04", "stage=%d clean=%d sectors=%lu", staged, clean_public, (unsigned long)capacity());
+    ESP_LOGI("R05", "MSC ready, card=%d", available);
     xTaskCreate(lights, "lights", 2048, NULL, 1, NULL);
-    if (available && exclusive)
-        start_network();
+    if (available && exclusive) {
+        if (buffers_init())
+            start_network();
+        else
+            ESP_LOGE("R05", "HTTP buffers unavailable, keeping USB only");
+    }
 }

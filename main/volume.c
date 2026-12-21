@@ -2,10 +2,14 @@
 #include <stdatomic.h>
 static FATFS fs[2];
 static Region part[2];
-static bool handed;
-static atomic_bool private_write;
-atomic_bool staged;
-bool available, clean_public;
+static atomic_bool handed;
+static bool writable;
+bool available;
+static atomic_uint last_io;
+#ifndef ESP_PLATFORM
+#define CONFIG_NH_USB_IDLE_MS 3000
+#define CONFIG_NH_DMA_KB 16
+#endif
 static atomic_uint epoch, last_write;
 static unsigned snapshot, seen;
 static uint32_t since;
@@ -69,29 +73,28 @@ static bool layout(uint32_t n) {
         }
     return true;
 }
-#include "stage_map.inc"
 unsigned usb_version(void) { return atomic_load(&epoch); }
+void note_usb(void) { last_io = now_ms(); }
 bool usb_quiet(void) {
-    return !(usb_version() & 1) && (uint32_t)(now_ms() - atomic_load(&last_write)) >= 2000;
+    return !(usb_version() & 1) && now_ms() - atomic_load(&last_io) >= CONFIG_NH_USB_IDLE_MS;
 }
+bool web_owned(void) { return writable && !handed; }
 DSTATUS media_status(BYTE d) {
-    if (d > 1 || !part[d].count)
+    if (d || !available)
         return STA_NOINIT;
-    return (d ? !private_write : handed) ? STA_PROTECT : 0;
+    return web_owned() ? 0 : STA_PROTECT;
 }
 // FatFs never reaches the card except through this range and ownership check.
 static DRESULT io(BYTE d, void *buf, uint32_t s, UINT n, bool wr) {
-    if (d > 1 || !bounds(s, n, part[d].count))
+    if (d || !bounds(s, n, part[d].count))
         return RES_PARERR;
     if (wr && media_status(d))
         return RES_WRPRT;
     while (n) {
-        UINT step = n > 8 ? 8 : n;
+        UINT step = n > CONFIG_NH_DMA_KB * 2 ? CONFIG_NH_DMA_KB * 2 : n;
         bus_lock(false);
         uint32_t physical = part[d].first + s;
-        bool ok = d ? ((!handed || staged) && (!wr || private_write) &&
-                       (!container.mapped || map_page(s, &physical, &step)))
-                    : unchanged();
+        bool ok = unchanged();
         if (ok)
             ok = hw_rw(physical, buf, step, wr);
         bus_unlock();
@@ -106,7 +109,7 @@ static DRESULT io(BYTE d, void *buf, uint32_t s, UINT n, bool wr) {
 DRESULT media_read(BYTE d, BYTE *b, uint32_t s, UINT n) { return io(d, b, s, n, false); }
 DRESULT media_write(BYTE d, const BYTE *b, uint32_t s, UINT n) { return io(d, (void *)b, s, n, true); }
 DRESULT media_ioctl(BYTE d, BYTE cmd, void *b) {
-    if (d > 1 || !part[d].count)
+    if (d || !part[d].count)
         return RES_PARERR;
     switch (cmd) {
     case CTRL_SYNC:
@@ -157,9 +160,8 @@ static bool clean_volume(unsigned d) {
     return true;
 }
 bool disk_start(uint32_t n) {
-    clean_public = false;
-    memset(&container, 0, sizeof(container));
-    available = staged = handed = private_write = false;
+    writable = available = handed = false;
+    note_usb();
     snapshot = epoch = 2;
     seen = 0;
     last_write = now_ms();
@@ -171,20 +173,29 @@ bool disk_start(uint32_t n) {
         available = false;
         return false;
     }
-    clean_public = clean_volume(0);
-    // Never write a physical second partition. A validated ordinary file is the only stage.
-    part[1].count = 0;
-    if (map_container() && f_mount(&fs[1], "1:", 1) == FR_OK && !fs[1].volbase && clean_volume(1)) {
-        char m[32] = {0};
-        size_t len;
-        if (read_small("1:/NHSTAGE.ID", m, sizeof(m) - 1, &len) && len == strlen(MARKER) &&
-            !memcmp(m, MARKER, len))
-            staged = private_write = true;
+    return true;
+}
+// Called with exclusive held after MSC has stopped accepting storage commands.
+bool take_volume(void) {
+    if (!handed || !usb_quiet())
+        return false;
+    handed = false;
+    f_mount(NULL, "0:", 0);
+    if (!view() || !clean_volume(0)) {
+        give_to_usb();
+        return false;
     }
+    writable = true;
     return true;
 }
 void give_to_usb(void) {
     f_mount(NULL, "0:", 0);
+    if (writable) {
+        atomic_fetch_add(&epoch, 2);
+        last_write = now_ms();
+    }
+    writable = false;
+    note_usb();
     handed = true;
 }
 uint32_t capacity(void) { return available && handed ? part[0].count : 0; }
@@ -193,13 +204,13 @@ bool usb_blocks(uint32_t lba, uint32_t off, void *buf, uint32_t n, bool write) {
         (uint64_t)n + off > (uint64_t)(capacity() - lba) * 512)
         return false;
     bus_lock(true);
+    if (!handed) {
+        bus_unlock();
+        return false;
+    }
     if (write)
         atomic_fetch_add(&epoch, 1);
     bool ok = true;
-    if (write && container.mapped && staged && (off || n % 512 || !map_intact(lba, buf, n / 512))) {
-        staged = false;
-        private_write = false;
-    }
     while (n && ok) {
         uint32_t sector = part[0].first + lba;
         uint32_t step = n >= 512 && !off ? (n / 512) * 512 : ((512 - off) < n ? 512 - off : n);
@@ -231,13 +242,14 @@ bool usb_blocks(uint32_t lba, uint32_t off, void *buf, uint32_t n, bool write) {
         last_write = now_ms();
         atomic_fetch_add(&epoch, 1);
     }
+    note_usb();
     bus_unlock();
     return ok;
 }
 uint64_t space_left(void) {
     FATFS *v;
     DWORD n;
-    if (!staged || f_getfree("1:", &n, &v) != FR_OK)
+    if (!web_owned() || f_getfree("0:", &n, &v) != FR_OK)
         return 0;
     return (uint64_t)n * v->csize * 512;
 }

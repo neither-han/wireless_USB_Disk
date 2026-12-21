@@ -10,11 +10,11 @@ def read(file):
 
 html = read("shell.in")
 for key, value in dict(
-    title="文件传输",
+    title="文件下载",
     style=read("style.css"),
-    navigation='<a class="active" href="/">文件传输</a>',
+    navigation='<a class="active" href="/">下载</a><a id="navUpload" hidden href="/upload.html">上传</a>',
     role="STA",
-    kicker="01 / FILE TRANSFER",
+    kicker="01 / FILE DOWNLOAD",
     body=read("files.in").replace("@actions@", read("actions.html")),
     script=read("files.js"),
     foot="下载前请确认仪器已保存完成",

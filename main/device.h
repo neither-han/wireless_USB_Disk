@@ -1,10 +1,10 @@
 #pragma once
-#include "nh.h"
-#include "esp_netif.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "nh.h"
 typedef struct {
     esp_netif_t *net;
     struct ifreq iface;
@@ -22,3 +22,9 @@ void transfer_stats(void);
 void activity(bool wifi);
 bool online(void);
 bool configured(void);
+
+bool pause_usb(void);
+void resume_usb(void);
+void expire_transfer(void);
+bool transfer_active(void);
+void usb_stats(char *msg, size_t len);

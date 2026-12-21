@@ -1,11 +1,30 @@
 #include "device.h"
-#include "lwip/sockets.h"
-#include "lwip/inet.h"
 #include "esp_heap_caps.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include <ctype.h>
 #include <stdlib.h>
 SemaphoreHandle_t exclusive;
-static char nonce[33];
+static char nonce[33], session[33];
+static uint32_t touched;
+extern const uint8_t upload_html[] asm("_binary_upload_html_start");
+bool transfer_active(void) { return session[0] != 0; }
+static void release(void) {
+    session[0] = 0;
+    resume_usb();
+}
+void expire_transfer(void) {
+    if (transfer_active() && now_ms() - touched >= CONFIG_NH_TIMEOUT * 1000)
+        release();
+}
+static Network rights(void) {
+    Network cfg = {0};
+    if (!read_network(&cfg))
+        memset(&cfg, 0, sizeof(cfg));
+    return cfg;
+}
+static const char *flag(bool on) { return on ? "true" : "false"; }
+
 extern const uint8_t sta_html[] asm("_binary_sta_html_start");
 static esp_err_t error(httpd_req_t *r, int code) {
     const char *s;
@@ -24,6 +43,9 @@ static esp_err_t error(httpd_req_t *r, int code) {
         break;
     case 409:
         s = "409 Conflict";
+        break;
+    case 423:
+        s = "423 Locked";
         break;
     case 413:
         s = "413 Payload Too Large";
@@ -94,6 +116,7 @@ static esp_err_t listing(httpd_req_t *r, Endpoint *side, const char *uri) {
     Response res = {.req = r};
     if (!decode(uri, path, true))
         return error(r, 403);
+    Network cfg = rights();
     int code = available ? list_files(path, emit, &res) : 200;
     if (res.failed)
         return ESP_FAIL;
@@ -103,18 +126,20 @@ static esp_err_t listing(httpd_req_t *r, Endpoint *side, const char *uri) {
         return ESP_FAIL;
     unsigned epoch = version_id();
     snprintf(tail, sizeof(tail),
-             "%s],\"ip\":\"%s\",\"port\":%u,\"card\":%s,\"usb\":%s,\"stage\":%s,\"free\":%llu,\"token\":\"%"
-             "s\",\"epoch\":%u}",
-             res.started ? "" : "{\"files\":[", ip, side->port, available ? "true" : "false",
-             usb_attached() ? "true" : "false", staged ? "true" : "false", (unsigned long long)space_left(),
-             nonce, epoch);
+             "%s],\"ip\":\"%s\",\"port\":%u,\"card\":%s,\"usb\":%s,\"upload\":%s,\"remove\":%s,\"token\":"
+             "\"%s\",\"epoch\":%u}",
+             res.started ? "" : "{\"files\":[", ip, side->port, flag(available), flag(usb_attached()),
+             flag(cfg.upload), flag(cfg.delete_files), nonce, epoch);
     if (httpd_resp_sendstr_chunk(r, tail) != ESP_OK)
         return ESP_FAIL;
     return httpd_resp_send_chunk(r, NULL, 0);
 }
 static int receive(void *ctx, uint8_t *buf, int n) {
     activity(true);
-    return httpd_req_recv(ctx, (char *)buf, n);
+    int got = httpd_req_recv(ctx, (char *)buf, n);
+    if (got > 0)
+        touched = now_ms();
+    return got;
 }
 static int transmit(void *ctx, uint8_t *buf, int n) {
     Response *res = ctx;
@@ -130,7 +155,7 @@ static esp_err_t receipt(httpd_req_t *r, Entry *e, const char *hash) {
              escaped, e->state, (unsigned long)e->size, hash);
     return httpd_resp_sendstr(r, msg);
 }
-static esp_err_t transfer(httpd_req_t *r, const char *raw, bool private) {
+static esp_err_t transfer(httpd_req_t *r, const char *raw) {
     char path[PATH_LEN];
     Entry job = {0};
     char hash[65];
@@ -147,11 +172,8 @@ static esp_err_t transfer(httpd_req_t *r, const char *raw, bool private) {
         httpd_resp_set_status(r, "201 Created");
         return receipt(r, &job, hash);
     }
-    if (private && !job_status(path, &job))
-        return error(r, 404);
-    const char *name = private ? job.name : strrchr(path, '/');
-    if (!private)
-        name = name ? name + 1 : path;
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
     char cd[840] = "attachment; filename*=UTF-8''";
     char *q = cd + strlen(cd);
     while (*name) {
@@ -161,7 +183,7 @@ static esp_err_t transfer(httpd_req_t *r, const char *raw, bool private) {
     httpd_resp_set_hdr(r, "Content-Disposition", cd);
     httpd_resp_set_type(r, "application/octet-stream");
     Response res = {.req = r};
-    int code = download(path, private, transmit, &res);
+    int code = download(path, transmit, &res);
     // A missing final chunk is a failed HTTP transfer, even after the last payload byte.
     if (code != 200)
         return res.started ? ESP_FAIL : error(r, code);
@@ -173,39 +195,94 @@ static esp_err_t route(httpd_req_t *r, Endpoint *ep) {
     httpd_resp_set_type(r, "application/json");
     if (!get && !write_allowed(r, ep))
         return error(r, 403);
-    if (!get && (!strncmp(u, "/delete/", 8) || !strncmp(u, "/cancel/", 8) || !strncmp(u, "/undo/", 6))) {
-        bool pending = !strncmp(u, "/cancel/", 8), undo = !strncmp(u, "/undo/", 6);
+    expire_transfer();
+#if CONFIG_NH_STATS
+    if (get && !strcmp(u, "/api/stats")) {
+        char stats[224];
+        usb_stats(stats, sizeof(stats));
+        return httpd_resp_sendstr(r, stats);
+    }
+#endif
+    if (get && !strcmp(u, "/api/status")) {
+        Network cfg = {0};
+        if (!transfer_active())
+            cfg = rights();
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "{\"upload\":%s,\"remove\":%s,\"busy\":%s,\"offline\":%s,\"usb\":%s,\"token\":\"%s\","
+                 "\"idle_ms\":%u}",
+                 flag(cfg.upload), flag(cfg.delete_files), flag(transfer_active() || !usb_quiet()),
+                 flag(transfer_active()), flag(usb_attached()), nonce, CONFIG_NH_USB_IDLE_MS);
+        return httpd_resp_sendstr(r, msg);
+    }
+    if (transfer_active()) {
+        if (get || !header(r, "X-NH-Session", session))
+            return error(r, 423);
+        if (!r->content_len && (!strcmp(u, "/api/transfer/end") || !strcmp(u, "/api/transfer/cancel"))) {
+            release();
+            return httpd_resp_sendstr(r, "{\"ok\":true}");
+        }
+        if (!strncmp(u, "/upload/", 8)) {
+            esp_err_t rc = transfer(r, u + 8);
+            if (rc != ESP_OK)
+                release();
+            else
+                touched = now_ms();
+            return rc;
+        }
+        return error(r, 409);
+    }
+    if (!get && !strcmp(u, "/api/transfer/begin")) {
+        if (r->content_len || !header(r, "X-NH-Confirm", "upload"))
+            return error(r, 400);
+        if (!usb_quiet())
+            return error(r, 423);
+        if (!rights().upload)
+            return error(r, 403);
+        if (!pause_usb())
+            return error(r, usb_quiet() ? 503 : 423);
+        if (!rights().upload) {
+            release();
+            return error(r, 403);
+        }
+        for (int i = 0; i < 4; i++)
+            sprintf(session + i * 8, "%08lx", (unsigned long)random_id());
+        touched = now_ms();
+        char msg[96];
+        snprintf(msg, sizeof(msg), "{\"session\":\"%s\"}", session);
+        esp_err_t rc = httpd_resp_sendstr(r, msg);
+        if (rc != ESP_OK)
+            release();
+        return rc;
+    }
+    if (!get && !strncmp(u, "/delete/", 8)) {
         char path[PATH_LEN], epoch[16];
-        if (r->content_len || !header(r, "X-NH-Confirm", "delete") ||
-            !decode(u + (undo ? 6 : 8), path, false))
+        if (r->content_len || !header(r, "X-NH-Confirm", "delete") || !decode(u + 8, path, false))
             return error(r, 403);
         unsigned version = usb_version();
         snprintf(epoch, sizeof(epoch), "%u", version);
-        if (!pending && !undo && !header(r, "X-NH-Version", epoch))
+        if (!header(r, "X-NH-Version", epoch))
             return error(r, 409);
-        int status = undo ? cancel_delete(path) : remove_file(path, pending, version);
-        if (status != 200 && status != 202)
+        if (!usb_quiet())
+            return error(r, 423);
+        if (!rights().delete_files)
+            return error(r, 403);
+        if (!pause_usb())
+            return error(r, usb_quiet() ? 503 : 423);
+        int status = rights().delete_files ? remove_file(path, version) : 403;
+        release();
+        if (status != 200)
             return error(r, status);
-        if (status == 202)
-            httpd_resp_set_status(r, "202 Accepted");
-        return httpd_resp_sendstr(r, status == 202 ? "{\"state\":\"deleting\"}" : "{\"state\":\"removed\"}");
+        return httpd_resp_sendstr(r, "{\"state\":\"removed\"}");
     }
+    if (!get && !strncmp(u, "/upload/", 8))
+        return error(r, 403);
     if (get && !strcmp(u, "/api/files"))
         return listing(r, ep, "");
     if (get && !strncmp(u, "/api/files/", 11))
         return listing(r, ep, u + 11);
-    if (!get && !strncmp(u, "/upload/", 8))
-        return transfer(r, u + 8, false);
     if (get && !strncmp(u, "/files/", 7))
-        return transfer(r, u + 7, false);
-    if (get && !strncmp(u, "/pending/", 9))
-        return transfer(r, u + 9, true);
-    if (get && !strncmp(u, "/api/transfers/", 15)) {
-        Entry e = {0};
-        if (!view() || !job_status(u + 15, &e))
-            return error(r, 404);
-        return receipt(r, &e, "");
-    }
+        return transfer(r, u + 7);
     return error(r, 404);
 }
 static esp_err_t handler(httpd_req_t *r) {
@@ -222,11 +299,19 @@ static esp_err_t handler(httpd_req_t *r) {
         httpd_resp_set_type(r, "text/html; charset=utf-8");
         return httpd_resp_sendstr(r, (const char *)sta_html);
     }
-    if (xSemaphoreTake(exclusive, 0) != pdTRUE)
+    if (r->method == HTTP_GET && !strcmp(r->uri, "/upload.html")) {
+        httpd_resp_set_type(r, "text/html; charset=utf-8");
+        return httpd_resp_sendstr(r, (const char *)upload_html);
+    }
+    // A brief network configuration read must not turn into a spurious HTTP 503.
+    // The 3-second media gate is still checked once, without queuing user operations.
+    if (xSemaphoreTake(exclusive, pdMS_TO_TICKS(250)) != pdTRUE)
         return error(r, 503);
     uint32_t start = now_ms();
+    (void)start;
     esp_err_t result = route(r, ep);
     xSemaphoreGive(exclusive);
+#if CONFIG_NH_STATS
     ESP_LOGI("http", "min_internal=%u largest=%u stack=%u max_sd_write_us=%lu request_ms=%lu",
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
@@ -234,6 +319,7 @@ static esp_err_t handler(httpd_req_t *r) {
              (unsigned long)(now_ms() - start));
     if (now_ms() - start > 150)
         transfer_stats();
+#endif
     return result;
 }
 static void keep_static(void *ctx) {}
@@ -255,7 +341,7 @@ bool serve(Endpoint *ep) {
     config.lru_purge_enable = true;
     config.task_priority = 4;
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.recv_wait_timeout = 30;
+    config.recv_wait_timeout = CONFIG_NH_TIMEOUT;
     config.send_wait_timeout = 20;
     httpd_handle_t hd = NULL;
     if (httpd_start(&hd, &config) != ESP_OK) {
@@ -269,6 +355,6 @@ bool serve(Endpoint *ep) {
         httpd_stop(hd);
         return false;
     }
-    ESP_LOGI("R04", "HTTP STA ready on port 80");
+    ESP_LOGI("R05", "HTTP STA ready on port 80");
     return true;
 }
