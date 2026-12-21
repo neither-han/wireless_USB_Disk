@@ -1,0 +1,11 @@
+menu "NH wireless disk"
+config NH_CLK
+    int "SDMMC CLK GPIO"
+    default 39
+config NH_CMD
+    int "SDMMC CMD GPIO"
+    default 38
+config NH_D0
+    int "SDMMC DAT0 GPIO"
+    default 40
+endmenu

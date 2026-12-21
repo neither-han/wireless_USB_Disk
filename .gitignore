@@ -1,0 +1,11 @@
+build*/
+sdkconfig
+sdkconfig.old
+__pycache__/
+*.img
+*.exe
+*.dll
+*.log
+.vscode/
+.codex/
+.local/

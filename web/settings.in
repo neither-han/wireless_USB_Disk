@@ -1,0 +1,18 @@
+<form id="settings" autocomplete="off">
+<div class="cols">
+<section><h2><b>AP</b>设备热点</h2>
+<label>热点名称（SSID）<input id="ap" required></label>
+<label>热点密码<input id="key" type="password" placeholder="留空保留原密码" autocomplete="new-password"></label>
+<div class="pair"><label>网页 IP 地址<input id="ip" required></label><label>子网掩码<input id="mask" required></label></div>
+<p class="sub">连接设备热点后，可传输文件和修改网络设置。<br>更改热点名称、密码或 IP 后，请重新连接。</p>
+<label>管理密钥<input id="admin" type="password" placeholder="仅提交时使用" required autocomplete="off"></label></section>
+<section><h2><b>STA</b>连接路由器</h2>
+<label>Wi-Fi 名称（SSID）<input id="sta" placeholder="留空停用路由器连接"></label>
+<label>Wi-Fi 密码<input id="pass" type="password" autocomplete="new-password" placeholder="留空复用原密码，更换网络时请核对"></label>
+<div class="pair"><label>地址分配<select id="mode"><option value="static">手动设置</option><option value="dhcp">自动获取（DHCP）</option></select></label><label>网页 IP 地址<input id="staip" required></label></div>
+<div class="pair" id="extra"><label>子网掩码<input id="netmask" required></label><label>默认网关<input id="gw" required></label></div>
+<p class="sub" id="auto" hidden>地址由路由器分配，连接后刷新查看。</p><p class="sub">当前访问地址　<b id="actual" style="font:bold 15px Consolas,monospace;color:var(--blue)"></b></p>
+</section></div>
+<div class="note"><p>修改将在下次冷启动时写入。电脑可通过 USB 查看明文密码。<br>仅在可信热点使用，HTTP 传输未加密。</p><div class="actions"><button class="btn" type="reset">撤销修改</button><button class="btn primary" id="save">暂存设置</button></div></div>
+<div class="note"><p>大文件同步需下次独立供电启动，复制期间 USB 暂不可用。</p><button type="button" class="btn" id="sync">安排完整同步</button></div>
+</form>

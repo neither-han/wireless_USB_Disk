@@ -1,0 +1,14 @@
+# Template only. Set an 8-63 character WPA2 password before use.
+version=1
+[ap]
+ssid=ExampleNetwork
+password=
+ip=192.168.4.1
+netmask=255.255.255.0
+[sta]
+ssid=
+password=
+mode=dhcp
+ip=
+netmask=
+gateway=

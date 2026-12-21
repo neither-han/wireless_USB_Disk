@@ -1,0 +1,5 @@
+<div class="bar"><div class="path"><i></i><button id="home">SD 卡</button><span>/</span><button id="folder">全部文件</button><small id="count"></small></div>
+@actions@</div>
+<div class="state"><b id="status">正在读取</b><span id="hint">示波器保存完成后，点“刷新”检查文件。</span></div>
+<table><thead><tr><th>文件名</th><th>大小</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
+<div class="foot"><span id="usb"></span><div class="space" id="free"></div></div>
