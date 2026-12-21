@@ -9,3 +9,9 @@ __pycache__/
 .vscode/
 .codex/
 .local/
+.cache/
+*.zip
+reports/
+*.elf
+*.bin
+*.pyc

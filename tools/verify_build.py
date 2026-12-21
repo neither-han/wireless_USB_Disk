@@ -1,16 +1,16 @@
-"""Check R04 build artifacts without reading, erasing or programming a device."""
+"""Check R05 build artifacts without reading, erasing or programming a device."""
 
 import hashlib, json, subprocess, sys, struct
 from pathlib import Path
 
-dest = Path(sys.argv[1] if len(sys.argv) > 1 else "build-r04")
+dest = Path(sys.argv[1] if len(sys.argv) > 1 else "build")
 cfg = json.loads((dest / "config/sdkconfig.json").read_text())
 assert cfg["IDF_TARGET"] == "esp32s3" and cfg["ESPTOOLPY_FLASHSIZE"] == "8MB"
 assert cfg["TINYUSB_MSC_ENABLED"] and cfg["ESP_CONSOLE_SECONDARY_NONE"]
 assert not any(
     cfg.get(k)
     for k in [
-        "SPIRAM",
+
         "LWIP_IPV6",
         "LWIP_IP_FORWARD",
         "LWIP_IPV4_NAPT",
@@ -18,7 +18,12 @@ assert not any(
     ]
 )
 pins = {k: cfg["NH_" + k] for k in ["CLK", "CMD", "D0", "D1", "D2", "D3"]}
-assert list(pins.values()) == [36, 35, 37, 38, 33, 34]
+outputs = list(pins.values())[:6 if cfg.get("NH_FOUR_BIT") else 3] + [cfg["NH_STORAGE_LED"],cfg["NH_NETWORK_LED"]]
+assert len(set(outputs)) == len(outputs), "Duplicate GPIO"
+assert not set(outputs).intersection({19,20,22,23,24,25,26,27,28,29,30,31,32,46}), "Reserved or invalid GPIO"
+assert not (cfg.get("SPIRAM_MODE_OCT") and set(outputs).intersection(range(33,38)))
+assert cfg["TINYUSB_MSC_BUFSIZE"] % 512 == 0
+assert not cfg.get("NH_USE_PSRAM") or cfg.get("SPIRAM")
 table = (dest / "partition_table/partition-table.bin").read_bytes()
 assert struct.unpack_from("<HBBII", table, 64) == (0x50AA, 0, 0, 0x10000, 0x1A9000)
 assert struct.unpack_from("<HBBII", table, 96) == (0x50AA, 1, 129, 0x1B9000, 0x177000)
@@ -31,7 +36,7 @@ for name in [
     "tud_msc_capacity_cb",
     "tud_msc_scsi_cb",
     "remove_file",
-    "apply_deletes",
+    "take_volume", "pause_usb", "resume_usb", "nh_msc_between_commands",
 ]:
     assert " T " + name + "\n" in names, name
 for name in [
@@ -39,7 +44,7 @@ for name in [
     "f_fdisk",
     "nvs_flash_erase",
     "sdmmc_erase_sectors",
-    "tud_disconnect",
+    "merge_jobs", "apply_deletes",
     "queue_config",
     "esp_netif_create_default_wifi_ap",
 ]:
@@ -47,32 +52,14 @@ for name in [
 image = (dest / "wireless_USB.bin").read_bytes()
 assert (
     len(image) < 0x1A9000
-    and b"R04" in image
+    and b"R05" in image
     and b"/api/network" not in image
     and b"/settings" not in image
 )
-data = "\n".join(
-    [
-        "R04 ESP32-S3 8MB STA only, PSRAM and forwarding disabled",
-        str(pins),
-        "Application size " + str(len(image)),
-        "SHA256 " + hashlib.sha256(image).hexdigest(),
-        *(
-            k + " = " + str(cfg.get(k, False))
-            for k in [
-                "ESP_DEFAULT_CPU_FREQ_MHZ",
-                "TINYUSB_MSC_BUFSIZE",
-                "LWIP_TCP_SND_BUF_DEFAULT",
-                "LWIP_TCP_WND_DEFAULT",
-                "ESP_WIFI_DYNAMIC_TX_BUFFER_NUM",
-                "NH_SD_FAST",
-                "NH_PIPELINE",
-                "NH_CHUNK_KB",
-            ]
-        ),
-    ]
-)
-print(data)
-report = Path("reports/R04")
-report.mkdir(exist_ok=True, parents=True)
-(report / (dest.name + ".txt")).write_text(data + "\n", encoding="utf8")
+import re
+sizes = subprocess.check_output(["xtensa-esp32s3-elf-nm","-S",str(dest/"wireless_USB.elf")],text=True)
+m = re.search(r"\b([0-9a-f]+) [bd] _mscd_epbuf$", sizes, re.M)
+assert m and int(m[1],16) == cfg["TINYUSB_MSC_BUFSIZE"] * (2 if cfg.get("NH_DOUBLE") else 1)
+assert "开始上传".encode() in image and b"transfer/begin" in image
+print("R05",pins,"PSRAM buffers",bool(cfg.get("NH_USE_PSRAM")),"MSC DMA bytes",int(m[1],16))
+print("application",len(image),"bytes, SHA256",hashlib.sha256(image).hexdigest())

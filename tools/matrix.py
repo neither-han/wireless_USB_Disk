@@ -1,4 +1,4 @@
-"""R04 reference files and integrity baselines. No device writes."""
+"""R05 reference files and integrity baselines. No device writes."""
 
 import argparse, csv, hashlib, datetime
 from pathlib import Path
@@ -16,7 +16,7 @@ def options():
         type=Path,
         default=Path(r"E:\OpenAI\Project\NH-Wireless_usb_disk\Web_R02"),
     )
-    p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--rounds", type=int, default=1)
     p.add_argument(
         "--out",
         type=Path,

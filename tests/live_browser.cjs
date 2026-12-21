@@ -31,7 +31,7 @@ let step = 'check arguments';
     step = 'load file list';
     await page.goto(endpoint.href);
     await page.waitForSelector('#rows tr');
-    assert.equal(await page.locator('nav a').count(), 1);
+    assert.equal(await page.locator('nav a').count(), 2);
     assert(!/wifi\.txt|nhcfg|nhstage/i.test(await page.innerText('#rows')));
     if (folder) {
       step = 'open test directory';
@@ -41,6 +41,7 @@ let step = 'check arguments';
     }
     step = 'check preview links';
     await page.waitForSelector('.previewLink');
+    await page.waitForFunction(() => !document.querySelector('#rows .busy'));
     const rows = page.locator('#rows tr');
     const seen = new Set();
     for (let i = 0; i < await rows.count(); ++i) {

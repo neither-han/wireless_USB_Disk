@@ -1,4 +1,4 @@
-"""Read-only R04 acceptance checks from a client attached to the selected device network."""
+"""Read-only R05 acceptance checks from a client attached to the selected device network."""
 
 import argparse, hashlib, http.client, json, time, urllib.parse
 from pathlib import Path
@@ -54,14 +54,15 @@ def main():
             conn.close()
 
     page = get("/")
-    if b"NH WIRELESS DISK" not in page or b"R04" not in page:
-        raise RuntimeError("Expected local NH R04 device")
+    if b"NH WIRELESS DISK" not in page or b"R05" not in page:
+        raise RuntimeError("Expected local NH R05 device")
     assert b"/settings" not in page and b"/api/network" not in page
     for item in (
         "/settings",
         "/api/network",
         "/api/sync",
         "/files/NHSTAGE.BIN",
+        "/files/NHUP010A.TMP",
         "/files/nhstag~1.bin",
     ):
         get(item, deny=True)
@@ -89,8 +90,8 @@ def main():
     print(
         "PASS read-only role and reserved path checks",
         "STA",
-        "stage",
-        listing["stage"],
+        "web upload/delete",
+        listing["upload"], listing["remove"],
         "USB",
         listing["usb"],
     )

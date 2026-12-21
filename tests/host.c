@@ -66,25 +66,8 @@ static void mbr(uint32_t second) {
     }
     assert(hw_rw(0, b, 1, true));
 }
-void reboot_disk(uint64_t budget) {
-    assert(disk_start(CARD));
-    if (budget)
-        apply_deletes();
-    merge_jobs(budget);
-    give_to_usb();
-    advance();
-    assert(view());
-    observed();
-    advance();
-}
-static uint32_t stage_lba;
-int has_stage(void) { return staged; }
-void stage_usb_override(void) {
-    uint8_t b[512];
-    assert(usb_blocks(stage_lba, 0, b, 512, false) && usb_blocks(stage_lba, 0, b, 512, true));
-    assert(!staged && media_write(1, b, 0, 1) == RES_WRPRT);
-}
-void init_disk(void *header) {
+void init_disk(void) {
+    assert(buffers_init());
     assert(!image);
     image = tmpfile();
     assert(image);
@@ -100,22 +83,15 @@ void init_disk(void *header) {
     MKFS_PARM options = {.fmt = FM_FAT32 | FM_SFD, .n_fat = 2, .au_size = 16384};
     assert(!f_mkfs("0:", &options, data_buf, CHUNK));
     formatting = false;
-    assert(disk_start(CARD) && !staged && media_write(1, data_buf, 0, 1) != RES_OK);
-    FIL f = {0};
-    UINT written;
-    assert(f_open(&f, "0:/NHSTAGE.BIN", FA_CREATE_NEW | FA_WRITE) == FR_OK);
-    assert(f_write(&f, header, 320 * 512, &written) == FR_OK && written == 320 * 512);
-    assert(f_lseek(&f, STAGE_SECTORS * 512) == FR_OK && f_size(&f) == STAGE_SECTORS * 512);
-    stage_lba = f.obj.fs->database + (f.obj.sclust - 2) * f.obj.fs->csize;
-    assert(f_close(&f) == FR_OK);
-    reboot_disk(0);
-    assert(staged && capacity() == VOL);
+    assert(disk_start(CARD));
+    give_to_usb();
+    assert(capacity()==VOL);
     assert(!usb_blocks(VOL, 0, data_buf, 1, true) && !usb_blocks(VOL - 1, 511, data_buf, 2, true));
     assert(!usb_blocks(1, 512, data_buf, 1, true) && media_write(0, data_buf, 1, 1) == RES_WRPRT);
     assert(media_read(0, data_buf, VOL, 1) == RES_PARERR);
     assert(usb_blocks(0, 0, data_buf, 512, false) && le32(data_buf + 28) == 0);
     data_buf[65] ^= 1;
-    assert(usb_blocks(0, 0, data_buf, 512, true) && staged);
+    assert(usb_blocks(0, 0, data_buf, 512, true));
     assert(view());
     observed();
     advance();
@@ -138,76 +114,61 @@ int simulate_host(const char *name, const char *text) {
     host = false;
     return 1;
 }
-void replace_live(void) {
-    uint8_t b[4096];
-    memset(b, 'B', sizeof(b));
-    for (int k = 0; k < 32; k += 8)
-        assert(usb_blocks(live_sector + k, 0, b, sizeof(b), true));
+
+static int input(void *ctx, uint8_t *buf, int n) {
+    int *count=ctx;
+    if(*count<=0)return -1;
+    n=n>*count?*count:n;
+    for(int i=0;i<n;i++)buf[i]=(uint8_t)((*count)--);
+    return n;
 }
-void corrupt_chain(void) {
-    FATFS pc = {0};
-    host = true;
-    assert(f_mount(&pc, "0:", 1) == FR_OK);
-    uint32_t c = (live_sector - pc.database) / pc.csize + 2;
-    assert(usb_blocks(pc.fatbase + c / 128, c % 128 * 4, &c, 4, true));
-    assert(f_mount(NULL, "0:", 0) == FR_OK);
-    host = false;
+static int output(void *ctx,uint8_t *buf,int n) {
+    int *count=ctx;
+    for(int i=0;i<n;i++)assert(buf[i]==(uint8_t)((*count)--));
+    return n;
 }
-// Host-only cluster map lets a second writer replay an equal-length capture while
-// the firmware still holds its read handle. No access to a physical drive.
-static uint32_t capture[16384];
-void capture_mat(Stream input, unsigned size, int overwrite) {
-    FATFS pc = {0};
-    FIL f = {0};
-    UINT written;
-    uint8_t buf[16384];
-    if (!overwrite) {
-        host = true;
-        assert(!f_mount(&pc, "0:", 1) && pc.csize == 32);
-        assert(!f_mkdir("0:/Scope"));
-        assert(!f_open(&f, "0:/Scope/Live.mat", FA_CREATE_NEW | FA_WRITE));
+int main(void){
+    init_disk();
+    puts("PASS MBR validation, FAT32, range and ownership");
+    for(int i=0;i<4;i++){
+        char txt[256]; Network cfg;
+        int n=snprintf(txt,sizeof(txt),"version=1\n[sta]\nssid=Lab\npassword=example123\nmode=dhcp\n[web]\nallow_upload=%d\nallow_delete=%d\n",i&1,i>>1);
+        assert(parse(txt,n,&cfg)&&cfg.upload==(i&1)&&cfg.delete_files==(i>>1));
     }
-    for (unsigned k = 0; size; k++) {
-        unsigned n = size > sizeof(buf) ? sizeof(buf) : size;
-        assert(k < 16384 && input(NULL, buf, n) == n);
-        if (overwrite) {
-            assert(usb_blocks(capture[k], 0, buf, n, true));
-        } else {
-            assert(!f_write(&f, buf, n, &written) && written == n);
-            capture[k] = pc.database + (f.clust - 2) * pc.csize;
-        }
-        size -= n;
-    }
-    if (!overwrite) {
-        assert(!f_close(&f) && !f_mount(NULL, "0:", 0));
-        host = false;
-    }
-}
-void set_full(int full) {
-    FATFS *v;
-    DWORD unused;
-    static DWORD saved;
-    assert(!f_getfree("1:", &unused, &v));
-    if (full) {
-        saved = v->free_clst;
-        v->free_clst = 0;
-    } else
-        v->free_clst = saved;
-}
-int simulate_move(const char *a, const char *b) {
-    FATFS pc = {0};
-    host = true;
-    assert(!f_mount(&pc, "0:", 1));
-    int status = f_rename(a, b);
-    assert(!f_mount(NULL, "0:", 0));
-    host = false;
-    return status;
-}
-int validate_text(char *s) {
-    Network c;
-    return parse(s, strlen(s), &c);
-}
-int valid_card_config(void) {
-    Network c;
-    return read_network(&c) && !strcmp(c.sta, "Lab");
+    char legacy[]="version=1\n[sta]\nssid=Lab\npassword=example123\nmode=dhcp\n";
+    Network cfg;
+    assert(parse(legacy,strlen(legacy),&cfg)&&!cfg.upload&&!cfg.delete_files);
+    char path[PATH_LEN];
+    assert(!decode("WiFi%2ETxt",path,false)&&!decode("NHUP00AF.TMP",path,false)&&!decode("../bad",path,false));
+    puts("PASS legacy read-only, four permissions and reserved names");
+    simulate_host("0:/WIFI.TXT","protected");
+    simulate_host("0:/fixture.csv","usb");
+    unsigned version=usb_version();
+    tick+=2999;
+    assert(!take_volume());
+    tick++;
+    assert(take_volume()&&!capacity());
+    assert(!usb_blocks(2,0,data_buf,512,true));
+    assert(remove_file("WIFI.TXT",version)==403);
+    Entry ent={0}; char hash[65]; int len=100;
+    assert(upload("fixture.csv",100,input,&len,&ent,hash)==409);
+    assert(upload("abort.csv",4097,input,&len,&ent,hash)==408);
+    assert(f_stat("0:/abort.csv",NULL)==FR_NO_FILE);
+    len=1048593;
+    assert(upload("capture.bin",len,input,&len,&ent,hash)==201&&!len);
+    give_to_usb();
+    assert(!web_owned()&&upload("bad.bin",12,input,&len,&ent,hash)==403);
+    assert(view());observed(); advance();
+    len=1048593;assert(download("capture.bin",output,&len)==200&&!len);
+    puts("PASS 2999/3000ms, abort, overwrite, 1MiB+17 verified download");
+    version=usb_version();
+    simulate_host("0:/fixture.csv","new");
+    tick+=3001;
+    assert(take_volume());
+    assert(remove_file("fixture.csv",version)==409);
+    assert(remove_file("capture.bin",usb_version())==200);
+    assert(f_stat("0:/capture.bin",NULL)==FR_NO_FILE);
+    give_to_usb();
+    fclose(image);
+    puts("PASS stale delete rejected and direct deletion");
 }
