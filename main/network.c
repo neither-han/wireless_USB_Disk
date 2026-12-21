@@ -1,5 +1,6 @@
 #include "device.h"
 #include "esp_wifi.h"
+#include "driver/gpio.h"
 #include "freertos/event_groups.h"
 #include "esp_event.h"
 #include "esp_timer.h"
@@ -42,8 +43,14 @@ static void reconnect(void *arg) {
 }
 static void events(void *arg, esp_event_base_t base, int32_t id, void *data) {
     if (base == WIFI_EVENT) {
-        if (id == WIFI_EVENT_AP_START)
+        if (id == WIFI_EVENT_AP_START) {
+            gpio_set_level(GPIO_NUM_1, 1);
             xEventGroupSetBits(started, 1);
+        }
+        if (id == WIFI_EVENT_AP_STOP)
+            gpio_set_level(GPIO_NUM_1, 0);
+        if (id == WIFI_EVENT_STA_STOP || id == WIFI_EVENT_STA_DISCONNECTED)
+            gpio_set_level(GPIO_NUM_2, 0);
         if (id == WIFI_EVENT_STA_START)
             xEventGroupSetBits(started, 2);
         if (id == WIFI_EVENT_STA_START && *active.sta && state != OVERLAP && state != INVALID) {
@@ -63,6 +70,7 @@ static void events(void *arg, esp_event_base_t base, int32_t id, void *data) {
         esp_timer_stop(retry);
         if (overlaps(ntohl(ip.ip.addr), ntohl(ip.netmask.addr), &active)) {
             state = OVERLAP;
+            gpio_set_level(GPIO_NUM_2, 0);
             esp_wifi_disconnect();
             esp_netif_dhcpc_stop(endpoints[1].net);
             esp_netif_ip_info_t zero = {0};
@@ -72,8 +80,10 @@ static void events(void *arg, esp_event_base_t base, int32_t id, void *data) {
         }
         wait_sec = 1;
         state = ONLINE;
+        gpio_set_level(GPIO_NUM_2, 1);
         ESP_LOGI("net", "STA " IPSTR ":8080", IP2STR(&ip.ip));
     } else if (id == IP_EVENT_STA_LOST_IP && state == ONLINE) {
+        gpio_set_level(GPIO_NUM_2, 0);
         state = CONNECTING;
         esp_wifi_disconnect();
         schedule();
@@ -114,7 +124,7 @@ void start_network(void) {
     memcpy(a.ap.password, active.key, strlen(active.key));
     a.ap.max_connection = 4;
     a.ap.channel = 1;
-    a.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    a.ap.authmode = *active.key ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &a));
     if (*active.sta) {
         wifi_config_t s = {0};
@@ -132,8 +142,11 @@ void start_network(void) {
         return;
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_NONE);
+
     // The default event handlers add each interface to lwIP on WIFI_EVENT_*_START.
     EventBits_t bits = xEventGroupWaitBits(started, 3, pdFALSE, pdTRUE, pdMS_TO_TICKS(5000));
+    ESP_LOGI("nh-state", "AP %s, STA configured=%d, LED1=%d LED2=%d", *active.key ? "WPA2" : "open",
+             !!*active.sta, gpio_get_level(GPIO_NUM_1), gpio_get_level(GPIO_NUM_2));
     if (bits & 1)
         serve(&endpoints[0]);
     if (bits & 2)

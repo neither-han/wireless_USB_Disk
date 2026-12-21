@@ -64,6 +64,13 @@ def fetch(name, staged, write):
 def check():
     d.init_disk()
     for bad in [
+        "WIFI.TXT",
+        "wifi.txt",
+        "%57ifi%2Etxt",
+        "WIFI.BAK",
+        "wifi.new",
+        "wifi.txt.bak",
+        "WiFi~1.TXT",
         "NHCFG/WIFI.TXT",
         "nhcfg./a",
         "%4ehCfG/a",
@@ -90,6 +97,10 @@ def check():
     def buf(s):
         return c.create_string_buffer(s.encode())
 
+    assert d.no_card_defaults()
+    assert d.validate_text(buf(cfg.replace("Dummy#=+&%", "")))
+    assert d.validate_text(buf(cfg.replace("password=Dummy#=+&%\n", "")))
+    assert not d.validate_text(buf(cfg.replace("Dummy#=+&%", "short")))
     assert d.validate_text(buf("\ufeff" + cfg.replace("\n", "\r\n")))
     for x in [
         cfg + "ip=\n",
@@ -219,6 +230,58 @@ def check():
     assert d.simulate_host(b"0:/NHCFG/WIFI.TXT", b"broken")
     d.reboot_disk(0)
     assert d.selected() == b"Updated" and d.pending_state() == b"invalid"
+    assert d.simulate_host(
+        b"0:/WIFI.TXT", cfg.replace("Test", "RootAP").replace("Dummy#=+&%", "").encode()
+    )
+    d.single_boot(1, 1)
+    assert d.selected() == b"RootAP" and d.config_at_root()
+    entries.clear()
+    assert d.list_files(b"", see, None) == 200 and b"WIFI.TXT" not in entries
+    assert fetch(b"WIFI.TXT", False, lambda b: None) == 403
+    assert upload(b"wifi.txt", 3, io.BytesIO(b"abc"))[0] == 403
+    assert d.queue_text(buf(cfg.replace("Test", "NewAP"))) == 202
+    d.single_boot(1, 0)
+    assert d.selected() == b"RootAP" and d.pending_state() == b"pending"
+    d.single_boot(2, 1)
+    assert d.selected() == b"RootAP" and d.pending_state() == b"none"
+    d.single_boot(1, 1)
+    assert d.selected() == b"NewAP" and d.pending_state() == b"applied"
+    assert d.queue_text(buf(cfg.replace("Test", "NewAP"))) == 200
+    # Verify persisted fields after AP/STA password, mode and address changes.
+    secured = static.replace("ssid=STA", "ssid=测试路由器").replace(
+        "test-only", "test#=1+2"
+    )
+    assert d.queue_text(buf(secured)) == 202
+    assert d.queue_text(buf(cfg)) == 409
+    d.single_boot(1, 1)
+    assert d.matches_active(buf(secured))
+    opened = secured.replace("Dummy#=+&%", "")
+    assert d.queue_text(buf(opened)) == 202
+    d.single_boot(1, 1)
+    assert d.matches_active(buf(opened))
+    assert upload(b"user.csv", 3, io.BytesIO(b"abc"))[0] == 503
+    for secret in [
+        b"WIFI.BAK",
+        b"WIFI.NEW",
+        b"NHCFG/WIFI.TXT",
+        b"wifi.txt",
+        b"WIFI.TXT",
+    ]:
+        assert fetch(secret, False, lambda b: None) == 403
+        assert upload(secret, 3, io.BytesIO(b"abc"))[0] == 403
+    print(
+        "PASS single-volume STA UTF-8, static IP, password and open AP changes, reserved paths",
+        flush=True,
+    )
+    assert d.queue_text(buf(cfg)) == 202
+    assert d.simulate_host(b"0:/WIFI.TXT", cfg.replace("Test", "PC").encode())
+    d.single_boot(1, 1)
+    assert d.selected() == b"PC" and d.pending_state() == b"conflict"
+    print(
+        "PASS root WIFI.TXT, open AP, device defaults, single-volume queue, different CID, USB precedence",
+        flush=True,
+    )
+    d.reboot_disk(0)
     print(
         "PASS layout, ownership, USB overwrite mid-stream, FAT loop, incomplete JPG, queue, config conflict and backup, paths, interrupted merge",
         flush=True,

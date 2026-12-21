@@ -3,3 +3,10 @@
 <div class="state"><b id="status">正在读取</b><span id="hint">示波器保存完成后，点“刷新”检查文件。</span></div>
 <table><thead><tr><th>文件名</th><th>大小</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
 <div class="foot"><span id="usb"></span><div class="space" id="free"></div></div>
+
+<dialog id="preview" aria-labelledby="pictureName">
+<div class="previewHead"><strong id="pictureName"></strong><button id="closePreview" aria-label="关闭预览">关闭 ×</button></div>
+<p id="pictureState" role="status">正在加载图片…</p>
+<img id="picture" hidden alt="">
+<div class="previewFoot"><a id="savePicture" class="link">下载原图</a></div>
+</dialog>

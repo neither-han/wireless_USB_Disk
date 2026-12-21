@@ -1,4 +1,4 @@
-"""Read-only R02 acceptance checks from a client attached to the selected device network."""
+"""Read-only R03 acceptance checks from a client attached to the selected device network."""
 
 import argparse, hashlib, http.client, json, time, urllib.parse
 from pathlib import Path
@@ -55,8 +55,8 @@ def main():
             conn.close()
 
     page = get("/")
-    if b"NH WIRELESS DISK" not in page or b"R02" not in page:
-        raise RuntimeError("Expected local NH R02 device")
+    if b"NH WIRELESS DISK" not in page or b"R03" not in page:
+        raise RuntimeError("Expected local NH R03 device")
     if a.role == "sta":
         assert b"/settings" not in page and b"/api/network" not in page
         for item in ("/settings", "/api/network", "/api/sync"):
@@ -68,10 +68,15 @@ def main():
     listing = json.loads(get("/api/files"))
     if not listing["card"]:
         raise RuntimeError("No supported card")
-    assert not any(x["name"].upper().startswith("NHCFG") for x in listing["files"])
+    assert not any(
+        x["name"].upper().startswith(("NHCFG", "WIFI.TXT", "WIFI.BAK", "WIFI.NEW"))
+        for x in listing["files"]
+    )
     for item in [
         "/api/files/NHCFG",
         "/files/nhcfg/WIFI.TXT",
+        "/files/WIFI.TXT",
+        "/files/%77ifi.txt",
         "/files/%4EHCFG/WIFI.BAK",
         "/files/NHCFG~1/WIFI.TXT",
         "/files/%252e%252e/WIFI.TXT",

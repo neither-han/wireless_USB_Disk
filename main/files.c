@@ -93,7 +93,7 @@ static int resolve(const char *path, char dst[PATH_LEN]) {
         FILINFO info;
         if (f_stat(dst, &info) != FR_OK)
             return unchanged() ? 404 : 409;
-        if (!safe_name(info.fname) || !strncasecmp(info.altname, "NHCFG", 5) || strcmp(leaf, info.fname))
+        if (!safe_name(info.fname) || reserved_name(info.altname) || strcmp(leaf, info.fname))
             return 403;
         if (!slash)
             break;
@@ -213,7 +213,7 @@ int list_files(const char *path, Visit fn, void *ctx) {
         }
         if (!*i.fname)
             break;
-        if (!safe_name(i.fname) || !strncasecmp(i.altname, "NHCFG", 5))
+        if (!safe_name(i.fname) || reserved_name(i.altname))
             continue;
         Entry e = {.size = i.fsize};
         strcpy(e.name, i.fname);

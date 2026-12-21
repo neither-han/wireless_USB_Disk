@@ -15,9 +15,43 @@ function row(item){
  const action=tr.insertCell();
  if(dir){el(action,'button','link','打开').onclick=label.onclick;return}
  if(busy){el(action,'span','busy','写入中');return}
+ const url=id?'/pending/'+id:'/files/'+join([...folder,name]);
+ if(/\.(jpe?g|png)$/i.test(name))el(action,'button','link previewLink','预览').onclick=()=>previewPicture(name,url,item.size);
  const a=el(action,'a','link','下载');
- a.href=id?'/pending/'+id:'/files/'+join([...folder,name]);a.download=name;
+ a.href=url;a.download=name;
  a.insertAdjacentHTML('afterbegin','<svg viewBox="0 0 24 24"><path d="M12 3v13m-6-6 6 6 6-6M3 16v5h18v-5"/></svg>');
+}
+let pictureUrl,reader;
+const dialog=$('preview'),picture=$('picture');
+function clearPicture(){
+ if(reader)reader.abort();
+ reader=null;picture.hidden=true;picture.removeAttribute('src');
+ if(pictureUrl)URL.revokeObjectURL(pictureUrl);
+ pictureUrl=null;
+}
+$('closePreview').onclick=()=>dialog.close();
+dialog.onclose=clearPicture;
+dialog.onclick=e=>{if(e.target===dialog&&e.clientX<dialog.getBoundingClientRect().left)dialog.close()};
+async function previewPicture(name,url,size){
+ clearPicture();
+ const task=reader=new AbortController(),message=$('pictureState');
+ $('pictureName').textContent=name;$('savePicture').href=url;$('savePicture').download=name;
+ message.textContent='正在加载图片…';message.hidden=false;dialog.showModal();
+ try{
+  const r=await fetch(url,{signal:task.signal,cache:'no-store'});
+  if(!r.ok)throw Error(error(r.status));
+  const data=await r.blob();
+  if(data.size!==size)throw Error('文件已变化，请刷新后重试。');
+  const b=new Uint8Array(await data.slice(0,8).arrayBuffer());
+  const jpeg=b[0]===255&&b[1]===216&&b[2]===255;
+  const png=[137,80,78,71,13,10,26,10].every((v,i)=>b[i]===v);
+  if(!jpeg&&!png)throw Error('图片格式无效。');
+  if(reader!==task)return;
+  picture.alt=name;
+  picture.src=pictureUrl=URL.createObjectURL(data.slice(0,data.size,jpeg?'image/jpeg':'image/png'));
+  await picture.decode();
+  if(reader===task){message.hidden=true;picture.hidden=false}
+ }catch(e){if(reader===task)message.textContent=e.name==='Error'?e.message:'图片加载失败，请刷新重试。'}
 }
 async function refresh(target=folder,recheck=false){
  const seq=++serial;
@@ -61,4 +95,4 @@ $('picker').onchange=()=>{
   try{const j=JSON.parse(x.responseText);tell(j.name+' 已暂存');localStorage.lastJob=j.id;refresh([])}catch{tell('请刷新核对暂存结果。')}
  };x.send(f);
 };
-refresh();
+refresh([],true);

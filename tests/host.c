@@ -17,6 +17,24 @@ uint32_t now_ms(void) { return tick; }
 void advance(void) { tick += 2500; }
 uint32_t random_id(void) { return ++sequence; }
 void register_drives(void) {}
+static unsigned fake_card = 1;
+void card_identity(char hex[65]) { digest(&fake_card, sizeof(fake_card), hex); }
+void single_boot(unsigned id, int cold) {
+    fake_card = id;
+    assert(disk_start(CARD));
+    staged = false;
+    boot_config(cold);
+    give_to_usb();
+    advance();
+    assert(view());
+    observed();
+    advance();
+}
+int no_card_defaults(void) {
+    Network c;
+    defaults_for_device(&c, "112233AABBCC");
+    return validate(&c) && !strcmp(c.ap, "NH-112233AABBCC") && !strcmp(c.key, "112233AABBCC") && !*c.sta;
+}
 bool hw_rw(uint32_t s, void *p, uint32_t n, bool w) {
     assert(image && s < CARD && n <= CARD - s);
     if (_fseeki64(image, (int64_t)s * 512, SEEK_SET))
@@ -194,6 +212,10 @@ int queue_text(char *s) {
 int validate_text(char *s) {
     Network c;
     return parse(s, strlen(s), &c);
+}
+int matches_active(char *s) {
+    Network c;
+    return parse(s, strlen(s), &c) && !memcmp(&active, &c, sizeof(c));
 }
 const char *selected(void) { return active.ap; }
 const char *pending_state(void) { return config_status; }

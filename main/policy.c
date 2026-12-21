@@ -26,12 +26,25 @@ bool utf8(const char *s) {
     }
     return true;
 }
+void defaults_for_device(Network *c, const char id[13]) {
+    *c = (Network){.ip = "192.168.4.1", .mask = "255.255.255.0", .mode = "dhcp"};
+    snprintf(c->ap, sizeof(c->ap), "NH-%.12s", id);
+    memcpy(c->key, id, 12);
+}
+bool reserved_name(const char *s) {
+    if (!strncasecmp(s, "NHCFG", 5) || !strncasecmp(s, "NH~", 3) || !strcasecmp(s, "NHSTAGE.ID"))
+        return true;
+    if (!strcasecmp(s, "System Volume Information") || !strcasecmp(s, "$RECYCLE.BIN"))
+        return true;
+    return !strncasecmp(s, "WIFI.TXT", 8) || !strncasecmp(s, "WIFI.BAK", 8) ||
+           !strncasecmp(s, "WIFI.NEW", 8) || !strncasecmp(s, "WIFI.TMP", 8) || !strncasecmp(s, "WIFI~", 5);
+}
 bool safe_name(const char *s) {
     size_t n = strlen(s);
     if (!n || n > 255 || *s == ' ' || s[n - 1] == ' ' || s[n - 1] == '.' || strpbrk(s, "/\\:*?\"<>|") ||
         !utf8(s))
         return false;
-    if (!strncasecmp(s, "NHCFG", 5) || !strncasecmp(s, "NH~", 3) || !strcasecmp(s, "NHSTAGE.ID"))
+    if (reserved_name(s))
         return false;
     for (; *s; s++)
         if (*s == '%' && isxdigit((unsigned char)s[1]) && isxdigit((unsigned char)s[2]))
@@ -122,7 +135,7 @@ bool terminated(const Network *c) {
 }
 bool validate(const Network *c) {
     uint32_t a, m, g;
-    if (!*c->ap || !utf8(c->ap) || !utf8(c->sta) || !password(c->key) || !ipv4(c->ip, &a) ||
+    if (!*c->ap || !utf8(c->ap) || !utf8(c->sta) || (*c->key && !password(c->key)) || !ipv4(c->ip, &a) ||
         !ipv4(c->mask, &m) || !host(a, m) || ~m < 15 || (*c->sta ? !password(c->pass) : !!*c->pass))
         return false;
     if (!strcmp(c->mode, "dhcp"))
@@ -180,7 +193,7 @@ bool parse(char *text, size_t n, Network *out) {
         flags |= 1 << i;
         strcpy(values[i], eq);
     }
-    if ((flags & 127) != 127 || !validate(&c))
+    if ((flags & 125) != 125 || !validate(&c))
         return false;
     *out = c;
     return true;

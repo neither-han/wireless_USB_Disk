@@ -6,6 +6,7 @@ import hashlib, json, os, subprocess, sys, re
 idf = Path(os.environ["IDF_PATH"])
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
+(root / "reports/R03").mkdir(parents=True, exist_ok=True)
 for name, flash in [("build", "4MB"), ("build-n16", "16MB"), ("build-mini", "8MB")]:
     dest = Path(name)
     print("Building", name, flush=True)
@@ -69,7 +70,7 @@ for name, flash in [("build", "4MB"), ("build-n16", "16MB"), ("build-mini", "8MB
     )[:4]
     print(name, flash, len(binary), hashlib.sha256(binary).hexdigest(), flush=True)
     print("\n".join(lines), flush=True)
-    (root / "reports" / (name + ".txt")).write_text(
+    (root / "reports" / "R03" / (name + ".txt")).write_text(
         "\n".join(
             [
                 "ESP-IDF 6.1.1 ESP32-S3 " + flash + " PSRAM disabled",

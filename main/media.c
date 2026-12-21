@@ -9,6 +9,7 @@
 #include "tusb.h"
 #include <stdatomic.h>
 static sdmmc_card_t card;
+void card_identity(char hex[65]) { digest(&card.cid, sizeof(card.cid), hex); }
 static SemaphoreHandle_t mutex;
 static atomic_bool usb_wait;
 static bool ejected, installed;

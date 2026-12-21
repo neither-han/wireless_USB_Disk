@@ -1,4 +1,4 @@
-# Template only. Set an 8-63 character WPA2 password before use.
+# Empty AP password opens the hotspot. For WPA2, use 8-63 printable ASCII characters.
 version=1
 [ap]
 ssid=ExampleNetwork

@@ -61,12 +61,16 @@ static bool header(httpd_req_t *r, const char *key, const char *value) {
     char buf[96];
     return httpd_req_get_hdr_value_str(r, key, buf, sizeof(buf)) == ESP_OK && !strcmp(buf, value);
 }
+static bool ap_host(httpd_req_t *r) {
+    char host[24];
+    snprintf(host, sizeof(host), "%s:80", active.ip);
+    return header(r, "Host", active.ip) || header(r, "Host", host);
+}
 static bool authorize(httpd_req_t *r) {
     char origin[48];
     snprintf(origin, sizeof(origin), "http://%s", active.ip);
-    if (!csrf[0] || now_ms() - issued > 300000 || !header(r, "Origin", origin) ||
-        !header(r, "Host", active.ip) || !header(r, "X-NH-Token", csrf) ||
-        !header(r, "X-NH-Admin", admin_key))
+    if (!csrf[0] || now_ms() - issued > 300000 || !header(r, "Origin", origin) || !ap_host(r) ||
+        !header(r, "X-NH-Token", csrf) || !header(r, "X-NH-Admin", admin_key))
         return false;
     csrf[0] = 0;
     return true;
@@ -90,57 +94,62 @@ static esp_err_t network_info(httpd_req_t *r) {
     snprintf((char *)data_buf, CHUNK,
              "{\"ap\":\"%s\",\"ip\":\"%s\",\"mask\":\"%s\",\"sta\":\"%s\",\"mode\":\"%s\",\"addr\":\"%s\","
              "\"netmask\":\"%s\",\"gw\":\"%s\",\"actual\":\"%s\",\"connection\":\"%s\",\"source\":\"%s\","
-             "\"status\":\"%s\",\"token\":\"%s\",\"stage\":%s}",
+             "\"status\":\"%s\",\"token\":\"%s\",\"stage\":%s,\"editable\":%s,\"open\":%s,\"savedPass\":%s}",
              a, active.ip, active.mask, s, active.mode, active.addr, active.netmask, active.gw, ip,
-             station_state(), source, config_status, csrf, staged ? "true" : "false");
+             station_state(), source, config_status, csrf, staged ? "true" : "false",
+             can_configure() ? "true" : "false", *active.key ? "false" : "true",
+             *active.pass ? "true" : "false");
     return httpd_resp_sendstr(r, (char *)data_buf);
 }
-static esp_err_t change(httpd_req_t *r, bool sync) {
+static esp_err_t change(httpd_req_t *r) {
     if (!authorize(r))
         return error(r, 403);
-    if (sync) {
-        if (!staged || r->content_len)
-            return error(r, 503);
-        if (!write_new("1:/SYNC.ALL", "NH-R02", 6))
-            return error(r, 409);
-    } else {
-        if (!r->content_len || r->content_len > 768 || !header(r, "Content-Type", "text/plain"))
-            return error(r, 400);
-        char body[769];
-        int p = 0;
-        while (p < r->content_len) {
-            int n = httpd_req_recv(r, body + p, r->content_len - p);
-            if (n <= 0)
-                return error(r, 408);
-            p += n;
-        }
-        if (memchr(body, 0, p))
-            return error(r, 400);
-        body[p] = 0;
-        Network next = active;
-        char *v[] = {next.ap,   next.key,  next.ip,   next.mask,    next.sta,
-                     next.pass, next.mode, next.addr, next.netmask, next.gw};
-        const int cap[] = {33, 64, 16, 16, 33, 64, 7, 16, 16, 16};
-        char *field = body;
-        for (int i = 0; i < 10; i++) {
-            char *line = strchr(field, '\n');
-            if ((i < 9) != !!line)
-                return error(r, 400);
-            if (line)
-                *line = 0;
-            if (strlen(field) >= cap[i] || !utf8(field))
-                return error(r, 400);
-            if (*field || (i != 1 && i != 5))
-                strcpy(v[i], field);
-            if (line)
-                field = line + 1;
-        }
-        if (!*next.sta)
-            next.pass[0] = 0;
-        int status = queue_config(&next);
-        if (status != 202)
-            return error(r, status);
+    bool open = header(r, "X-NH-Open", "1");
+    if (!header(r, "X-NH-Open", "0") && !open)
+        return error(r, 400);
+    if (!r->content_len || r->content_len > 768 ||
+        (!header(r, "Content-Type", "text/plain") && !header(r, "Content-Type", "text/plain;charset=UTF-8")))
+        return error(r, 400);
+    char body[769];
+    int p = 0;
+    while (p < r->content_len) {
+        int n = httpd_req_recv(r, body + p, r->content_len - p);
+        if (n <= 0)
+            return error(r, 408);
+        p += n;
     }
+    if (memchr(body, 0, p))
+        return error(r, 400);
+    body[p] = 0;
+    Network next = active;
+    char *v[] = {next.ap,   next.key,  next.ip,   next.mask,    next.sta,
+                 next.pass, next.mode, next.addr, next.netmask, next.gw};
+    const int cap[] = {33, 64, 16, 16, 33, 64, 7, 16, 16, 16};
+    char *field = body;
+    for (int i = 0; i < 10; i++) {
+        char *line = strchr(field, '\n');
+        if ((i < 9) != !!line)
+            return error(r, 400);
+        if (line)
+            *line = 0;
+        if (strlen(field) >= cap[i] || !utf8(field))
+            return error(r, 400);
+        if (*field || (i != 1 && i != 5))
+            strcpy(v[i], field);
+        if (line)
+            field = line + 1;
+    }
+    if (open)
+        memset(next.key, 0, sizeof(next.key));
+    else if (!*next.key)
+        return error(r, 400);
+    if (!*next.sta)
+        memset(next.pass, 0, sizeof(next.pass));
+    int status = queue_config(&next);
+    if (status == 200)
+        return httpd_resp_sendstr(r, "{\"state\":\"unchanged\"}");
+    if (status != 202)
+        return error(r, status);
     httpd_resp_set_status(r, "202 Accepted");
     return httpd_resp_sendstr(r, "{\"state\":\"pending\"}");
 }
@@ -235,9 +244,7 @@ static esp_err_t route(httpd_req_t *r, Endpoint *ep) {
     httpd_resp_set_type(r, "application/json");
     if (ep->ap) {
         if (!strcmp(u, "/api/network"))
-            return !header(r, "Host", active.ip) ? error(r, 403) : get ? network_info(r) : change(r, false);
-        if (!get && !strcmp(u, "/api/sync"))
-            return change(r, true);
+            return !ap_host(r) ? error(r, 403) : get ? network_info(r) : change(r);
     }
     if (get && !strcmp(u, "/api/files"))
         return listing(r, ep, "");

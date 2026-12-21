@@ -10,7 +10,7 @@
 <div class="head"><div><div class="kicker">@kicker@</div><h1>@title@</h1></div><div class="art" aria-hidden="true"></div></div>
 @body@
 <output id="info" aria-live="polite"></output>
-<footer><span>NH WIRELESS DISK　/　R02</span><span>@foot@</span></footer>
+<footer><span>NH WIRELESS DISK　/　R03</span><span>@foot@</span></footer>
 </main>
 <script>
 const $=k=>document.getElementById(k),tell=s=>$('info').textContent=s;

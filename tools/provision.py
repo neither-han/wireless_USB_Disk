@@ -22,10 +22,7 @@ if a.header:
 elif a.id and re.fullmatch("[a-fA-F0-9]{12}", a.id) and sys.stdout.isatty():
     key = seed.read_text().strip()
     for purpose, n in [("AP", 16), ("ADMIN", 24)]:
-        print(
-            purpose,
-            hashlib.sha256(f"{key}/{purpose}/{a.id.upper()}".encode()).hexdigest()[:n],
-        )
+        print(purpose, a.id.upper() if purpose=="AP" else hashlib.sha256(f"{key}/{purpose}/{a.id.upper()}".encode()).hexdigest()[:n])
 else:
     sys.exit(
         "Use --id <12 hexadecimal digits> in a local interactive terminal. Do not capture output."
